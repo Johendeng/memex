@@ -5,6 +5,7 @@ mod memories;
 #[cfg(feature = "ocr")]
 mod ocr;
 mod dedup;
+mod density;
 mod embed;
 mod filter;
 mod httpd;
@@ -65,6 +66,8 @@ enum Cmd {
     },
     /// Print the parsed text of one indexed file
     Read { file_id: i64 },
+    /// 信息密度漏斗：解释某文件为何进/不进索引（L0/L1 评分明细）
+    Why { path: String },
     /// Run as MCP stdio server (for Agent integration)
     Mcp {
         #[command(subcommand)]
@@ -263,6 +266,45 @@ fn run() -> Result<()> {
                     print!("{c}");
                 }
                 println!();
+            }
+        }
+
+        Some(Cmd::Why { path }) => {
+            // 相对化：尝试把绝对路径剥到已注册 folder 下，失败则原样处理
+            let abs = std::path::Path::new(path);
+            let mut rel = path.clone();
+            for f in &meta.folders {
+                if let Ok(r) = abs.strip_prefix(&f.path) {
+                    rel = r.to_string_lossy().replace('\\', "/");
+                    break;
+                }
+            }
+            let segments: Vec<&str> = rel.split('/').collect();
+            let name = segments.last().copied().unwrap_or("");
+            let ext = abs
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let size = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
+            // 同目录聚集（目录里条目数量，仅作惩罚参考）
+            let cluster = abs
+                .parent()
+                .and_then(|d| std::fs::read_dir(d).ok())
+                .map(|rd| rd.filter_map(|e| e.ok()).count())
+                .unwrap_or(0);
+            println!("{}", density::explain(&rel, &ext, size, cluster));
+            match density::evaluate(&segments, name, &ext, size) {
+                Some(_) => {
+                    if let Some(f) = meta.files.iter().find(|f| f.rel_path == rel) {
+                        println!(
+                            "已注册: file #{} (content_indexed={}, value_score={})",
+                            f.id, f.content_indexed, f.value_score
+                        );
+                    } else {
+                        println!("未注册（尚未跑 memex index）");
+                    }
+                }
+                None => {}
             }
         }
 

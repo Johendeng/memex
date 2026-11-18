@@ -65,6 +65,10 @@ export const api = {
     get: () => call('cmd_filter_get'),
     save: (rules) => call('cmd_filter_save', { rules })
   },
+  density: {
+    why: (path) => call('cmd_why', { path }),
+    filteredList: () => call('cmd_filtered_list')
+  },
   tags: {
     all: () => call('cmd_tags'),
     dims: () => call('cmd_dims'),

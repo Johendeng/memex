@@ -120,6 +120,29 @@
       <div v-if="embedMsg" class="row muted" style="font-size:12px;margin-bottom:8px">{{ embedMsg }}</div>
     </div>
 
+    <!-- 信息密度漏斗（只读） -->
+    <div class="card" id="set-density">
+      <span class="card-title">信息密度筛选 <span class="muted" style="font-size:11px;font-weight:normal">（自动，无需配置）</span></span>
+      <p class="muted" style="font-size:12px;margin-bottom:10px;line-height:1.8">
+        Memex 自动评估每个文件的信息密度：<b>低价值文件</b>（锁文件、&lt;1KB 小文件、依赖目录、资源镜像等）不进索引；
+        <b>中等价值</b>只进关键词索引；<b>高价值</b>（文档/笔记/方案）才进语义向量层。<br/>
+        下方列出当前索引中会被筛掉的文件（只读参考，重新索引后自动生效）。
+      </p>
+      <div class="row" style="gap:12px;font-size:12px;margin-bottom:8px" v-if="densityLoaded">
+        <span class="muted">将被筛除 <b>{{ densityTotal }}</b> 个文件</span>
+        <button class="btn ghost" style="padding:2px 10px;font-size:11px" @click="showFiltered = !showFiltered">
+          {{ showFiltered ? '收起列表' : '查看列表' }}
+        </button>
+      </div>
+      <div v-if="showFiltered" style="max-height:220px;overflow-y:auto;border:1px solid var(--border,#e0e0e0);border-radius:8px;padding:8px">
+        <div v-if="!densityItems.length" class="muted" style="font-size:12px">（空 — 当前索引没有低价值文件）</div>
+        <div v-for="f in densityItems" :key="f.id" class="row" style="justify-content:space-between;font-size:11px;padding:2px 4px">
+          <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" :title="f.rel_path">{{ f.rel_path }}</span>
+          <span class="muted" style="flex-shrink:0;margin-left:8px">{{ formatBytes(f.size) }}</span>
+        </div>
+      </div>
+    </div>
+
     <!-- 索引管理 -->
     <div class="card">
       <span class="card-title">索引管理</span>
@@ -402,6 +425,21 @@ async function loadIdxStats() {
   } catch (_) {}
 }
 
+// --- density funnel (read-only filtered list) ---
+const densityItems = ref([])
+const densityTotal = ref(0)
+const densityLoaded = ref(false)
+const showFiltered = ref(false)
+
+async function loadFilteredList() {
+  try {
+    const r = await api.density.filteredList()
+    densityItems.value = r.items || []
+    densityTotal.value = r.total || 0
+    densityLoaded.value = true
+  } catch (_) {}
+}
+
 function startProgressPoll() {
   stopProgressPoll()
   progressTimer = setInterval(async () => {
@@ -575,6 +613,7 @@ onMounted(() => {
   load()
   refreshVectorStatus()
   loadIdxStats()
+  loadFilteredList()
   // Check if embedding is already in progress (e.g. started from another tab)
   api.embedProgress().then(r => {
     if (r.in_progress) {

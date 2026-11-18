@@ -124,6 +124,10 @@ pub struct FileRec {
     pub mtime: u64,
     #[serde(default)]
     pub content_indexed: bool,
+    /// 信息密度评分 0-100（density.rs 三层漏斗）。0 = 未评分（旧数据，迁移时补）。
+    /// <25 不进任何索引；25-64 只进 bigram；≥65 进向量层。
+    #[serde(default)]
+    pub value_score: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +294,10 @@ pub struct ChunkRec {
     pub seq: i64,
     #[serde(default)]
     pub char_len: u32,
+    /// 信息密度漏斗：该 chunk 所属文件的 value_score ≥ VECTOR_PASS。
+    /// false = 不进向量层（embed 写空向量标记，语义搜索跳过）。
+    #[serde(default)]
+    pub vector_ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -827,6 +835,18 @@ impl BigramIndex {
         texts: &[String],
         chunk_offsets: &[u64],
     ) {
+        self.add_file_with_prewritten_scored(file_id, texts, chunk_offsets, false)
+    }
+
+    /// 信息密度漏斗版本：`vector_ok` = 该文件 value_score ≥ VECTOR_PASS，
+    /// chunk 落盘时携带，embed 据此写空向量标记（不进语义搜索）。
+    pub fn add_file_with_prewritten_scored(
+        &mut self,
+        file_id: i64,
+        texts: &[String],
+        chunk_offsets: &[u64],
+        vector_ok: bool,
+    ) {
         if chunk_offsets.len() != texts.len() {
             eprintln!(
                 "add_file_with_prewritten: offset/text length mismatch ({} vs {})",
@@ -870,6 +890,7 @@ impl BigramIndex {
                 file_id,
                 seq: seq as i64,
                 char_len,
+                vector_ok,
             });
 
             // Update sentinel at new chunks.len()
@@ -1080,6 +1101,9 @@ fn migrate_old_format(bytes: &[u8]) -> Result<BigramIndex> {
             file_id: c.file_id,
             seq: c.seq,
             char_len,
+            // Legacy index has no density info — assume vector-tier; a
+            // subsequent Phase-1 rescan re-scores and corrects it.
+            vector_ok: true,
         });
     }
     text_offsets.push(offset);

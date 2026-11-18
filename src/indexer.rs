@@ -50,6 +50,9 @@ pub struct IndexStats {
     /// 仅标题索引（等待 Phase 2）的文件数
     #[serde(default)]
     pub title_only: u64,
+    /// 信息密度漏斗淘汰的文件数（L0 硬排除 + L1 低分）
+    #[serde(default)]
+    pub filtered: u64,
 }
 
 /// Split text into overlapping chunks on char boundaries.
@@ -195,10 +198,6 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
                 Ok(m) => m.len(),
                 Err(_) => { stats.skipped += 1; continue; }
             };
-            if !rules.accepts(path, size) {
-                stats.skipped += 1;
-                continue;
-            }
 
             let rel = match path.strip_prefix(root) {
                 Ok(r) => r.to_string_lossy().replace('\\', "/"),
@@ -208,6 +207,21 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
+
+            // ---- 信息密度漏斗（零配置，density.rs）----
+            // L0 硬排除 + L1 评分。<25 的文件连标题都不进索引。
+            let rel_segments: Vec<&str> = rel.split('/').collect();
+            let name = rel_segments.last().copied().unwrap_or("");
+            let Some(value_score) = crate::density::evaluate(&rel_segments, name, &ext, size)
+            else {
+                stats.filtered += 1;
+                continue;
+            };
+
+            if !rules.accepts(path, size) {
+                stats.skipped += 1;
+                continue;
+            }
             let mtime = entry
                 .metadata()
                 .ok()
@@ -227,7 +241,11 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
                     stats.unchanged += 1;
                     seen_old_ids.insert(*old_id);
                     if let Some(f) = old_file_recs.get(old_id) {
-                        pending_files.push(f.clone());
+                        // value_score 用本次漏斗评分覆盖（旧版本字段可能为
+                        // 0，Phase 2 会把 0 当噪音跳过内容索引）
+                        let mut f = f.clone();
+                        f.value_score = value_score;
+                        pending_files.push(f);
                     }
                     PROGRESS_DONE.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -236,7 +254,11 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
                     stats.title_only += 1;
                     seen_old_ids.insert(*old_id);
                     if let Some(f) = old_file_recs.get(old_id) {
-                        pending_files.push(f.clone());
+                        // value_score 用本次漏斗评分覆盖（旧版本字段可能为
+                        // 0，Phase 2 会把 0 当噪音跳过内容索引）
+                        let mut f = f.clone();
+                        f.value_score = value_score;
+                        pending_files.push(f);
                     }
                     PROGRESS_DONE.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -268,6 +290,7 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
                 size,
                 mtime,
                 content_indexed: false,
+                value_score,
             });
             stats.indexed += 1;
             stats.title_only += 1;
@@ -287,15 +310,34 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
     flush_title_batch(&mut pending_adds, &mut pending_files, idx, meta, &mut next_file_id, &mut flush_count);
 
     // Remove deleted files from index
+    // （含被信息密度漏斗新淘汰的文件：它们不在 seen_old_ids 里 —— 从
+    //   索引和 meta 双向清除；同时顺手对 meta.files 按唯一 id 去重，
+    //   修复旧版本 extend-only 累积的重复条目。）
     {
-        let mut ix = idx.write().unwrap();
-        for (old_id, _, _, _) in old_files.values() {
-            if !seen_old_ids.contains(old_id) {
-                ix.remove_file(*old_id);
+        let removed: Vec<i64> = old_files
+            .values()
+            .filter(|(old_id, _, _, _)| !seen_old_ids.contains(old_id))
+            .map(|(old_id, _, _, _)| *old_id)
+            .collect();
+        {
+            let mut ix = idx.write().unwrap();
+            for id in &removed {
+                ix.remove_file(*id);
+            }
+            if let Err(e) = ix.save_postings() {
+                eprintln!("title indexing: idx.save_postings() failed: {e:#}");
             }
         }
-        if let Err(e) = ix.save_postings() {
-            eprintln!("title indexing: idx.save_postings() failed: {e:#}");
+        if !removed.is_empty() {
+            let mut m = meta.lock().unwrap();
+            let before = m.files.len();
+            m.files.retain(|f| !removed.contains(&f.id));
+            if m.files.len() != before {
+                eprintln!(
+                    "meta: dropped {} file recs (deleted or funnel-filtered)",
+                    before - m.files.len()
+                );
+            }
         }
     }
 
@@ -337,22 +379,52 @@ fn flush_title_batch(
     }
 
     // 2. Apply adds to index in memory (brief write lock, no disk I/O)
+    //    vector_ok: title chunk 也按 value_score 分层（title 搜索靠 bigram，
+    //    vector_ok=false 只影响向量层，title 命中不受影响）。
     {
+        let mut score_by_id: HashMap<i64, i32> = HashMap::with_capacity(files.len());
+        for f in &files {
+            score_by_id.insert(f.id, f.value_score);
+        }
         let mut ix = idx.write().unwrap();
         for (file_id, chunks, offsets) in &prewritten {
             if chunks.is_empty() {
                 ix.remove_file(*file_id);
             } else {
-                ix.add_file_with_prewritten(*file_id, chunks, offsets);
+                let vok = score_by_id
+                    .get(file_id)
+                    .map(|s| crate::density::vector_eligible(*s))
+                    .unwrap_or(false);
+                ix.add_file_with_prewritten_scored(*file_id, chunks, offsets, vok);
             }
         }
     }
 
     // 2. Apply files to meta in memory (brief lock, no disk I/O)
     //    Search reads from in-memory state, so this makes new files searchable.
+    //    Replace-by-id: a full re-scan re-registers existing files with fresh
+    //    recs (new value_score) — replace in place instead of appending, so
+    //    meta.files never accumulates duplicate entries (bug fixed 2026-11:
+    //    454k entries / 242k unique files in the wild).
     {
         let mut m = meta.lock().unwrap();
-        m.files.extend(files);
+        // Position index for O(1) replace-by-id (m.files can hold 240k+ recs;
+        // a linear find per file would be O(n·m) over a full scan).
+        let mut pos: HashMap<i64, usize> = m
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id, i))
+            .collect();
+        for f in files {
+            match pos.get(&f.id) {
+                Some(&i) => m.files[i] = f,
+                None => {
+                    pos.insert(f.id, m.files.len());
+                    m.files.push(f);
+                }
+            }
+        }
         m.next_file_id = *next_file_id;
     }
 
@@ -401,6 +473,8 @@ fn index_content_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) 
             .files
             .iter()
             .filter(|f| !f.content_indexed)
+            // 信息密度漏斗：低分文件不解析内容（title chunk#0 保留，可按文件名搜索）
+            .filter(|f| crate::density::bigram_eligible(f.value_score))
             .cloned()
             .collect();
         (fp, files)
@@ -574,14 +648,24 @@ fn flush_batch(
     }
 
     // Phase 2: remove old chunks + add new chunks in memory (brief write lock, no disk I/O)
+    // vector_ok: score ≥ VECTOR_PASS (65) 的文件才进向量层 — 从 meta 查 value_score。
     {
+        // file_id -> value_score 快照（brief meta lock）
+        let scores: HashMap<i64, i32> = {
+            let m = meta.lock().unwrap();
+            m.files.iter().map(|f| (f.id, f.value_score)).collect()
+        };
         let mut ix = idx.write().unwrap();
         for (file_id, chunks, offsets) in &prewritten {
             if chunks.is_empty() {
                 ix.remove_file(*file_id);
             } else {
+                let vok = scores
+                    .get(file_id)
+                    .map(|s| crate::density::vector_eligible(*s))
+                    .unwrap_or(false);
                 ix.remove_file(*file_id);
-                ix.add_file_with_prewritten(*file_id, chunks, offsets);
+                ix.add_file_with_prewritten_scored(*file_id, chunks, offsets, vok);
             }
         }
     }
@@ -839,6 +923,30 @@ fn process_watcher_events(
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
 
+                // ---- 信息密度漏斗（与 Phase 1 扫描同一套规则）----
+                let rel_segments: Vec<&str> = rel_path.split('/').collect();
+                let name = rel_segments.last().copied().unwrap_or("");
+                let Some(value_score) =
+                    crate::density::evaluate(&rel_segments, name, &ext, size)
+                else {
+                    // L0/低分文件：若旧版本已索引过，先从索引与 meta 中移除
+                    let old_id = {
+                        let m = meta.lock().unwrap();
+                        m.files
+                            .iter()
+                            .find(|f| f.rel_path == rel_path)
+                            .map(|f| f.id)
+                    };
+                    if let Some(id) = old_id {
+                        let mut ix = idx.write().unwrap();
+                        ix.remove_file(id);
+                        let mut m = meta.lock().unwrap();
+                        m.files.retain(|ff| ff.id != id);
+                        meta_changed = true;
+                    }
+                    continue;
+                };
+
                 // Parse text (no locks held)
                 let text = match parser::extract_text(path) {
                     Ok(t) => t,
@@ -872,6 +980,7 @@ fn process_watcher_events(
                             f.mtime = mtime;
                             f.ext = ext.clone();
                             f.content_indexed = true;
+                            f.value_score = value_score;
                         }
                     } else {
                         m.files.push(FileRec {
@@ -882,6 +991,7 @@ fn process_watcher_events(
                             size,
                             mtime,
                             content_indexed: true,
+                            value_score,
                         });
                     }
                     file_id
@@ -889,12 +999,13 @@ fn process_watcher_events(
 
                 // Step 2: replace in index (disk I/O outside lock, then brief write lock)
                 {
+                    let vok = crate::density::vector_eligible(value_score);
                     let offsets = store::append_texts_to_disk(&chunks);
                     let mut ix = idx.write().unwrap();
                     ix.remove_file(file_id);
                     if let Some(offs) = offsets {
                         if !chunks.is_empty() {
-                            ix.add_file_with_prewritten(file_id, &chunks, &offs);
+                            ix.add_file_with_prewritten_scored(file_id, &chunks, &offs, vok);
                         }
                     }
                 }

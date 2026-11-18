@@ -10,6 +10,7 @@ pub mod memories;
 #[cfg(feature = "ocr")]
 pub mod ocr;
 pub mod dedup;
+pub mod density;
 pub mod embed;
 pub mod filter;
 pub mod httpd;

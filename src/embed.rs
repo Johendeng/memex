@@ -146,7 +146,12 @@ fn fingerprint_spots(count: u64) -> Vec<usize> {
 /// 读取指纹：(写入时的 chunk 总数, 抽样 (pos, file_id, char_len) 列表)。
 fn read_vector_fingerprint() -> Option<(u64, Vec<(usize, i64, u32)>)> {
     let vec_path = crate::vector::vector_path().ok()?;
-    let bytes = std::fs::read(fingerprint_path(&vec_path)).ok()?;
+    read_fingerprint_file(&fingerprint_path(&vec_path))
+}
+
+/// 从指定指纹文件读取：(写入时的 chunk 总数, 抽样列表)。
+fn read_fingerprint_file(p: &std::path::Path) -> Option<(u64, Vec<(usize, i64, u32)>)> {
+    let bytes = std::fs::read(p).ok()?;
     let mut cursor = 0usize;
     let mut rd_u64 = |buf: &[u8]| -> Option<u64> {
         if cursor + 8 > buf.len() {
@@ -176,6 +181,15 @@ fn write_vector_fingerprint(chunks_meta: &[crate::store::ChunkRec]) {
     let Ok(vec_path) = crate::vector::vector_path() else {
         return;
     };
+    write_fingerprint_file(&fingerprint_path(&vec_path), chunks_meta);
+}
+
+/// 断点续传 tmp 的 sidecar 指纹路径（vectors.bin.tmp.fp）。
+fn tmp_fp_path(tmp_path: &std::path::Path) -> std::path::PathBuf {
+    tmp_path.with_extension("tmp.fp")
+}
+
+fn write_fingerprint_file(p: &std::path::Path, chunks_meta: &[crate::store::ChunkRec]) {
     let count = chunks_meta.len() as u64;
     let mut buf = Vec::with_capacity(8 + fingerprint_spots(count).len() * 24 + 8);
     buf.extend_from_slice(&count.to_le_bytes());
@@ -187,7 +201,7 @@ fn write_vector_fingerprint(chunks_meta: &[crate::store::ChunkRec]) {
         buf.extend_from_slice(&(c.file_id as u64).to_le_bytes());
         buf.extend_from_slice(&(c.char_len as u64).to_le_bytes());
     }
-    let _ = std::fs::write(fingerprint_path(&vec_path), buf);
+    let _ = std::fs::write(p, buf);
 }
 
 /// 对所有已索引 chunk 做嵌入，流式写入 vectors.bin。
@@ -250,8 +264,55 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
     // Stream vectors to a temp file, then rename → vectors.bin
     let vec_path = vector::vector_path()?;
     let tmp_path = vec_path.with_extension("bin.tmp");
-    let mut file = std::fs::File::create(&tmp_path)
-        .with_context(|| format!("无法创建临时向量文件: {}", tmp_path.display()))?;
+    // ---- 断点续传（收养残留 tmp）----
+    // tmp 本身就是进度：外层 count 头 + 按位置顺序追加的记录。上次中断
+    // 留下的 tmp 若与当前 chunks 对齐（sidecar 指纹校验 count+抽样），
+    // 以追加模式收养续写；不对齐则丢弃全量重建。半条记录截断回退到
+    // 最后一条完整记录边界。
+    let mut file: std::fs::File;
+    let mut adopted_done: Option<usize> = None;
+    let tmp_adoptable = tmp_path.exists()
+        && match read_fingerprint_file(&tmp_fp_path(&tmp_path)) {
+            Some((count, spots)) => {
+                count == chunks_count as u64
+                    && spots.iter().all(|&(pos, file_id, char_len)| {
+                        pos < chunks_count
+                            && (file_id == 0 || {
+                                let cur = &chunks_meta[pos];
+                                cur.file_id == 0
+                                    || (cur.file_id == file_id && cur.char_len == char_len)
+                            })
+                    })
+            }
+            None => false,
+        };
+    if tmp_adoptable {
+        match adopt_tmp(&tmp_path) {
+            Some((f, done)) => {
+                eprintln!(
+                    "resuming embedding: adopted leftover tmp ({done}/{} chunks done)",
+                    chunks_count
+                );
+                file = f;
+                adopted_done = Some(done);
+            }
+            None => {
+                eprintln!("vectors.bin.tmp unreadable — discarding, full rebuild");
+                file = std::fs::File::create(&tmp_path)
+                    .with_context(|| format!("无法创建临时向量文件: {}", tmp_path.display()))?;
+            }
+        }
+    } else {
+        if tmp_path.exists() {
+            eprintln!("vectors.bin.tmp stale (index changed) — discarding, full rebuild");
+        }
+        file = std::fs::File::create(&tmp_path)
+            .with_context(|| format!("无法创建临时向量文件: {}", tmp_path.display()))?;
+    }
+    if adopted_done.is_none() {
+        // 全新 tmp：写 sidecar 指纹，供中断后续传校验
+        write_fingerprint_file(&tmp_fp_path(&tmp_path), &chunks_meta);
+    }
 
     // ---- 增量复用（v1.2.1）----
     // vectors.bin 按位置与 BigramIndex.chunks 对齐，且位置稳定：
@@ -261,6 +322,8 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
     // chunk 已变死的位置改写为空标记（0 长度）。
     let mut new_start: usize = 0;
     let mut reuse_ok = false;
+    // 收养了 tmp 就跳过旧向量复用（tmp 里 0..done 已经写好）
+    if adopted_done.is_none() {
     {
         use std::io::Read;
         if let Ok(mut old) = std::fs::File::open(&vec_path) {
@@ -380,14 +443,19 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
         // First run (or old file unusable): plain full-embed header.
         file.write_all(&(chunks_count as u64).to_le_bytes())?;
     }
+    }
 
-    if new_start >= chunks_count {
+    // 续写起点：收养 tmp 的进度，或增量复用起点
+    let embed_from = adopted_done.unwrap_or(new_start);
+    EMBED_DONE.store(embed_from as u64, Ordering::Relaxed);
+    if embed_from >= chunks_count {
         // Nothing new to embed — flush and rename. Instant on unchanged index.
         file.flush()?;
         drop(file);
         std::fs::rename(&tmp_path, &vec_path)
             .with_context(|| format!("rename {:?} → {:?}", tmp_path, vec_path))?;
         write_vector_fingerprint(&chunks_meta);
+        let _ = std::fs::remove_file(tmp_fp_path(&tmp_path));
         eprintln!("incremental: all {chunks_count} chunk vectors up to date");
         return Ok(());
     }
@@ -400,8 +468,8 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
     );
 
     const BATCH: usize = 16;
-    let mut done = 0usize;
-    for start in (new_start..chunks_count).step_by(BATCH) {
+    let mut done = embed_from;
+    for start in (embed_from..chunks_count).step_by(BATCH) {
         let end = std::cmp::min(start + BATCH, chunks_count);
 
         // Acquire read lock ONLY for reading texts, then release immediately.
@@ -415,7 +483,10 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
         let batch: Vec<String> = (0..all_texts.len())
             .map(|i| {
                 let text = &all_texts[i];
-                if chunks_meta[start + i].file_id == 0 || text.trim().is_empty() {
+                let cm = &chunks_meta[start + i];
+                // 信息密度漏斗：非向量层文件的 chunk 一律嵌入占位空白（模型需要
+                // 非空输入），落盘时写空向量标记 — top_k 自然跳过，不进语义搜索。
+                if cm.file_id == 0 || text.trim().is_empty() || !cm.vector_ok {
                     String::from(" ")
                 } else {
                     text.clone()
@@ -427,8 +498,8 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
 
         for (i, emb) in embeddings.into_iter().enumerate() {
             let chunk = &chunks_meta[start + i];
-            if chunk.file_id == 0 {
-                // Dead chunk: write empty vector (bincode: u64(0))
+            if chunk.file_id == 0 || !chunk.vector_ok {
+                // Dead or non-vector-tier chunk: write empty vector (bincode: u64(0))
                 file.write_all(&0u64.to_le_bytes())?;
             } else {
                 // Write inner length + f32 data (bincode-compatible)
@@ -458,9 +529,79 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
         .with_context(|| format!("rename {:?} → {:?}", tmp_path, vec_path))?;
 
     write_vector_fingerprint(&chunks_meta);
+    let _ = std::fs::remove_file(tmp_fp_path(&tmp_path));
 
     eprintln!("embedded {} chunks → vectors.bin (streaming write)", done);
     Ok(())
+}
+
+/// 尽量填满 buf；返回实际读到的字节数（Ok(0) = 干净 EOF）。
+fn read_full(f: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut got = 0usize;
+    while got < buf.len() {
+        match f.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// 断点续传：扫描 tmp 统计完整记录数，返回 (读+写句柄, 已完成记录数)。
+/// 半条记录（崩溃截断）回退到最后一条完整记录边界（set_len 截断）。
+/// 调用方负责先做 sidecar 指纹校验（索引未变才可收养）。
+fn adopt_tmp(tmp_path: &std::path::Path) -> Option<(std::fs::File, usize)> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(tmp_path)
+        .ok()?;
+    let mut hdr = [0u8; 8];
+    if read_full(&mut f, &mut hdr).ok()? != 8 {
+        return None; // 连外层 count 头都不完整 — 无法收养
+    }
+    let mut done = 0usize;
+    let mut off: u64 = 8;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match read_full(&mut f, &mut hdr) {
+            Ok(8) => {}
+            Ok(0) => break, // 记录边界上的干净 EOF
+            _ => {
+                // 半条记录头 — 截断回最后完整边界
+                let _ = f.set_len(off);
+                let _ = f.seek(SeekFrom::Start(off));
+                break;
+            }
+        }
+        let vlen = u64::from_le_bytes(hdr) as usize;
+        let mut remaining = vlen * 4;
+        let mut ok = true;
+        while remaining > 0 {
+            let n = std::cmp::min(remaining, buf.len());
+            match read_full(&mut f, &mut buf[..n]) {
+                Ok(m) if m == n => remaining -= m,
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            let _ = f.set_len(off);
+            let _ = f.seek(SeekFrom::Start(off));
+            break;
+        }
+        off += 8 + (vlen as u64) * 4;
+        done += 1;
+    }
+    if f.seek(SeekFrom::End(0)).is_err() {
+        return None;
+    }
+    Some((f, done))
 }
 
 /// CLI 兼容：从磁盘加载索引后调用 embed_all_with_idx。

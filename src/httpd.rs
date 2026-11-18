@@ -496,6 +496,85 @@ fn dispatch(
             };
             serde_json::to_value(&hits)?
         }
+        "cmd_why" => {
+            // 信息密度漏斗：解释某文件进/不进索引的原因（CLI `memex why` 同款）
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if path.is_empty() {
+                return Err(anyhow::anyhow!("empty path"));
+            }
+            let m = meta.lock().unwrap();
+            let abs = std::path::Path::new(path);
+            let mut rel = path.to_string();
+            for f in &m.folders {
+                if let Ok(r) = abs.strip_prefix(&f.path) {
+                    rel = r.to_string_lossy().replace('\\', "/");
+                    break;
+                }
+            }
+            let segments: Vec<&str> = rel.split('/').collect();
+            let name = segments.last().copied().unwrap_or("");
+            let ext = abs
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let size = std::fs::metadata(abs).map(|md| md.len()).unwrap_or(0);
+            let cluster = abs
+                .parent()
+                .and_then(|d| std::fs::read_dir(d).ok())
+                .map(|rd| rd.filter_map(|e| e.ok()).count())
+                .unwrap_or(0);
+            let verdict = crate::density::evaluate(&segments, name, &ext, size);
+            let reg = m.files.iter().find(|f| f.rel_path == rel);
+            serde_json::json!({
+                "rel": rel,
+                "ext": ext,
+                "size": size,
+                "score": verdict,
+                // None = L0 硬排除；Some(s) = L1 分数（<25 不进索引，25-64 仅全文，>=65 进向量）
+                "layer": match verdict {
+                    None => "excluded",
+                    Some(sc) if !crate::density::bigram_eligible(sc) => "excluded",
+                    Some(sc) if !crate::density::vector_eligible(sc) => "bigram_only",
+                    Some(_) => "vector",
+                },
+                "detail": crate::density::explain(&rel, &ext, size, cluster),
+                "registered": reg.is_some(),
+                "registered_score": reg.map(|f| f.value_score),
+            })
+        }
+        "cmd_filtered_list" => {
+            // 只读「被过滤文件」列表：已注册文件中 score < 25 的（即漏斗淘汰但
+            // 仍留有 meta 记录的）。注意：Phase 1 淘汰的文件其实已从 meta 清除，
+            // 此列表展示的是「旧版本索引里存在、按新漏斗会被排除」的文件 ——
+            // 对未重扫/未重新索引的用户展示漏斗会清理什么。
+            let m = meta.lock().unwrap();
+            let mut filtered: Vec<serde_json::Value> = Vec::new();
+            for f in &m.files {
+                if crate::density::bigram_eligible(f.value_score) {
+                    continue;
+                }
+                if filtered.len() >= 500 {
+                    break; // 上限保护，前端分页展示
+                }
+                filtered.push(serde_json::json!({
+                    "id": f.id,
+                    "rel_path": f.rel_path,
+                    "ext": f.ext,
+                    "size": f.size,
+                    "value_score": f.value_score,
+                }));
+            }
+            let total_filtered = m
+                .files
+                .iter()
+                .filter(|f| !crate::density::bigram_eligible(f.value_score))
+                .count();
+            serde_json::json!({
+                "items": filtered,
+                "total": total_filtered,
+                "truncated": total_filtered > filtered.len(),
+            })
+        }
         "cmd_filter_get" => serde_json::to_value(&meta.lock().unwrap().filter_rules)?,
         "cmd_filter_save" => {
             let rules: filter::FilterRules = serde_json::from_value(
