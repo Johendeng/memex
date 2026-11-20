@@ -15,14 +15,14 @@
 [Setup]
 AppName=Memex
 AppId={{MEMEX-2026-JohenDeng}
-AppVersion=1.2.1
+AppVersion=1.3.0
 AppPublisher=JohenDeng
 AppPublisherURL=https://github.com/JohenDeng/memex
 DefaultDirName=C:\Memex
 DefaultGroupName=Memex
 DisableProgramGroupPage=yes
 OutputDir=Output
-OutputBaseFilename=Memex-Setup-1.2.1
+OutputBaseFilename=Memex-Setup-1.3.0
 Compression=lzma2/ultra64
 SolidCompression=yes
 PrivilegesRequired=admin

@@ -41,11 +41,20 @@ pub fn search(meta: &Meta, idx: &BigramIndex, query: &str, limit: usize) -> Resu
     // Score per chunk.
     let mut scores: HashMap<u32, f64> = HashMap::new();
     if bigrams.is_empty() {
-        // Single char / all punctuation: fall back to a linear contains() scan.
+        // Single char / all punctuation: go through the inverted index
+        // instead of a linear contains() scan (which opened chunks.text once
+        // per chunk — 6M file reads held the read lock and froze serve).
+        // A chunk contains char c ⟺ some bigram containing c has a posting
+        // for it (lone-char chunks excepted — negligible). Multi-char
+        // all-punctuation queries have no bigrams and return no results
+        // (previously they also froze the whole scan for near-zero results).
         let ql = q.to_lowercase();
-        for (cid, _) in idx.chunks.iter().enumerate() {
-            if idx.get_chunk_text(cid as u32).to_lowercase().contains(&ql) {
-                scores.insert(cid as u32, 1.0);
+        let mut chars = ql.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            for bg in idx.bigrams_containing(c) {
+                for p in idx.get_postings(&bg) {
+                    *scores.entry(p.chunk_id).or_insert(0.0) += 1.0;
+                }
             }
         }
     } else {

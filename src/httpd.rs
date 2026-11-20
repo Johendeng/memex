@@ -319,9 +319,10 @@ fn dispatch(
                 total_bytes += f.size;
             }
             // vector status
-            let (has_vec, vec_count, vec_dim) = match vector::VectorIndex::load() {
-                Ok(vi) => (true, vi.vectors.len(), embed::DIM),
-                _ => (false, 0, embed::DIM),
+            // 只读 vectors.bin 头部 u64 计数（避免为计数全量加载 ~3GB 向量）
+            let (has_vec, vec_count, vec_dim) = match vector::vector_count_on_disk() {
+                Some(n) => (true, n as usize, embed::DIM),
+                None => (false, 0, embed::DIM),
             };
             serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -631,9 +632,9 @@ fn dispatch(
         }
         // ---- M3: embedding (hybrid search support) ----
         "cmd_vector_status" => {
-            let has = std::path::Path::new(&vector::vector_path()?).exists();
+            let has = vector::vector_path().map(|p| p.exists()).unwrap_or(false);
             let n = if has {
-                vector::VectorIndex::load()?.vectors.len()
+                vector::vector_count_on_disk().unwrap_or(0) as usize
             } else {
                 0
             };
@@ -788,15 +789,65 @@ fn dispatch(
             })
         }
         // ---- duplicate file scan + cleanup ----
+        // cmd_dedup_scan is start-and-poll: it spawns at most ONE background
+        // scan thread (repeated calls while running just return live progress
+        // — no concurrent SHA-256 passes), serves the cached result when the
+        // index has not changed (ms instead of a full re-scan), and reports
+        // hashing progress so the UI can show a progress bar.
         "cmd_dedup_scan" => {
-            // Snapshot under lock, hash off-lock — avoids blocking other API calls
-            // during the ~60s SHA-256 computation phase.
-            let snap = {
+            // 1. Fresh cached result? (fingerprint matches current Meta)
+            {
                 let m = meta.lock().unwrap();
-                crate::dedup::snapshot(&m)
-            };
-            let result = crate::dedup::scan_files(&snap)?;
-            serde_json::to_value(&result)?
+                if let Some(r) = crate::dedup::try_cached_scan(&m) {
+                    return Ok(serde_json::json!( {
+                        "scanning": false, "from_cache": true,
+                        "hashed": 0, "hash_total": 0,
+                        "groups": r.groups, "total_groups": r.total_groups,
+                        "total_dup_files": r.total_dup_files,
+                        "total_savings_bytes": r.total_savings_bytes,
+                    } ));
+                }
+            }
+            // 2. Already scanning? Return live progress, don't spawn another.
+            if crate::dedup::SCAN_RUNNING.load(Ordering::Relaxed) {
+                let st = {
+                    let m = meta.lock().unwrap();
+                    crate::dedup::scan_status(&m)
+                };
+                return Ok(serde_json::to_value(&st)?);
+            }
+            // 3. Start one background scan thread.
+            // Zero the counters up-front (synchronously) so a poll race with
+            // the spawned thread can never read the PREVIOUS scan's leftover
+            // 100%-complete counters as this scan's progress.
+            crate::dedup::reset_progress(0);
+            crate::dedup::SCAN_RUNNING.store(true, Ordering::Relaxed);
+            let meta2 = meta.clone();
+            std::thread::spawn(move || {
+                let result = {
+                    // Snapshot under lock (instant), hash off-lock
+                    let snap = {
+                        let m = meta2.lock().unwrap();
+                        crate::dedup::snapshot(&m)
+                    };
+                    crate::dedup::scan_files(&snap)
+                };
+                match result {
+                    Ok(r) => {
+                        let m = meta2.lock().unwrap();
+                        crate::dedup::store_scan_cache(&m, r);
+                    }
+                    Err(e) => eprintln!("dedup scan failed: {e:#}"),
+                }
+                crate::dedup::SCAN_RUNNING.store(false, Ordering::Relaxed);
+            });
+            // Return immediately: scanning started, progress at 0
+            serde_json::json!( {
+                "scanning": true, "from_cache": false,
+                "hashed": 0, "hash_total": 0,
+                "groups": [], "total_groups": 0,
+                "total_dup_files": 0, "total_savings_bytes": 0,
+            })
         }
         "cmd_dedup_clean" => {
             // Args: { hashes: [hashString, ...] }
@@ -817,12 +868,21 @@ fn dispatch(
                     let m = meta.lock().unwrap();
                     crate::dedup::snapshot(&m)
                 };
-                // Phase 2: scan off-lock (SHA-256 hashing, ~3s, no blocking)
+                // Phase 2: scan off-lock (SHA-256 hashing, ~3s, no blocking).
+                // Not the shared background scan: clean needs its own fresh
+                // result under one lock scope; SCAN_RUNNING is untouched.
                 let scan_result = crate::dedup::scan_files(&snap)?;
                 // Phase 3: acquire locks only for deletion (fast: batch retain + chunk mark)
                 let mut m = meta.lock().unwrap();
                 let mut ix = idx.write().unwrap();
                 let result = crate::dedup::clean_from_scan(&mut m, &mut ix, &scan_result, &hashes)?;
+                // Phase 4: refresh the shared scan cache off-lock — the
+                // post-clean snapshot is fully materialized in `result`
+                // (keeper files, minus deleted copies), so re-derive the
+                // cached scan from it without another hash pass.
+                let post_clean = crate::dedup::post_clean_result(&scan_result, &hashes);
+                crate::dedup::store_scan_cache(&m, post_clean);
+                drop(m);
                 serde_json::to_value(&result)?
             }
         }

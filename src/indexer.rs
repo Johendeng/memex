@@ -217,6 +217,12 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
                 stats.filtered += 1;
                 continue;
             };
+            // L1 <25：连标题也不注册（不进 seen_old_ids → 下方 removed 清理
+            // 会把它从索引 + meta 双向清除，包括旧版本遗留的内容 chunks）
+            if !crate::density::bigram_eligible(value_score) {
+                stats.filtered += 1;
+                continue;
+            }
 
             if !rules.accepts(path, size) {
                 stats.skipped += 1;
@@ -314,7 +320,8 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
     //   索引和 meta 双向清除；同时顺手对 meta.files 按唯一 id 去重，
     //   修复旧版本 extend-only 累积的重复条目。）
     {
-        let removed: Vec<i64> = old_files
+        // HashSet：漏斗淘汰后 removed 可达数十万 id，Vec.contains 是 O(n·m)
+        let removed: std::collections::HashSet<i64> = old_files
             .values()
             .filter(|(old_id, _, _, _)| !seen_old_ids.contains(old_id))
             .map(|(old_id, _, _, _)| *old_id)
@@ -327,17 +334,80 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
             if let Err(e) = ix.save_postings() {
                 eprintln!("title indexing: idx.save_postings() failed: {e:#}");
             }
+            // serve 进程跑全量索引时 postings 全进了 delta —— 收尾时合并回
+            // postings.bin，否则 delta 重新膨胀到 GB 级
+            if let Err(e) = ix.maybe_merge_delta() {
+                eprintln!("title indexing: delta merge failed: {e:#}");
+            }
         }
-        if !removed.is_empty() {
+        {
             let mut m = meta.lock().unwrap();
             let before = m.files.len();
-            m.files.retain(|f| !removed.contains(&f.id));
+            // removed 清除 + 按唯一 id 去重（旧版本 extend-only 累积的重复
+            // 条目）。必须保留最后一份：flush_title_batch 的 replace-by-id 按
+            // 最后位置替换（本次扫描的 fresh rec），陈旧的第一份要丢弃——
+            // 否则 unchanged 覆盖的 value_score 会被陈旧 score=0 覆盖回去。
+            let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            let mut keep = vec![false; m.files.len()];
+            let mut ri = m.files.len();
+            while ri > 0 {
+                ri -= 1;
+                if !removed.contains(&m.files[ri].id) && seen.insert(m.files[ri].id) {
+                    keep[ri] = true;
+                }
+            }
+            let mut wi = 0usize;
+            for ri in 0..m.files.len() {
+                if keep[ri] {
+                    m.files.swap(ri, wi);
+                    wi += 1;
+                }
+            }
+            m.files.truncate(wi);
             if m.files.len() != before {
                 eprintln!(
-                    "meta: dropped {} file recs (deleted or funnel-filtered)",
+                    "meta: dropped {} file recs (deleted/funnel-filtered/duplicated)",
                     before - m.files.len()
                 );
+                if let Err(e) = m.save() {
+                    eprintln!("meta: save after cleanup failed: {e:#}");
+                }
             }
+        }
+    }
+
+    // ---- 漏斗 vector_ok 纠正 ----
+    // unchanged 快路径不重写 chunks；v3→v4 迁移的存量 chunk 默认
+    // vector_ok=true。按 meta 最新分数幂等重算，每次全量扫描执行一次。
+    {
+        let score_by_id: HashMap<i64, i32> = {
+            let m = meta.lock().unwrap();
+            m.files.iter().map(|f| (f.id, f.value_score)).collect()
+        };
+        let mut corrected = 0u64;
+        {
+            let mut ix = idx.write().unwrap();
+            for c in ix.chunks.iter_mut() {
+                if c.file_id == 0 {
+                    continue; // dead chunk
+                }
+                let ok = score_by_id
+                    .get(&c.file_id)
+                    .map(|sc| crate::density::vector_eligible(*sc))
+                    .unwrap_or(false);
+                if c.vector_ok != ok {
+                    c.vector_ok = ok;
+                    corrected += 1;
+                }
+            }
+            if corrected > 0 {
+                if let Err(e) = ix.save() {
+                    eprintln!("funnel: idx.save() after vector_ok fix failed: {e:#}");
+                }
+            }
+        }
+        if corrected > 0 {
+            eprintln!("funnel: corrected vector_ok on {corrected} chunks");
         }
     }
 
@@ -345,8 +415,8 @@ fn index_titles_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) -
     // Don't reset phase here — caller decides whether Phase 2 follows
 
     eprintln!(
-        "title indexing done: {} scanned, {} indexed, {} unchanged, {} skipped",
-        stats.scanned, stats.indexed, stats.unchanged, stats.skipped
+        "title indexing done: {} scanned, {} indexed, {} unchanged, {} skipped, {} filtered",
+        stats.scanned, stats.indexed, stats.unchanged, stats.skipped, stats.filtered
     );
 
     Ok(stats)
@@ -437,6 +507,13 @@ fn flush_title_batch(
             let ix = idx.read().unwrap();
             if let Err(e) = ix.save() {
                 eprintln!("title indexing: idx.save() failed: {e:#}");
+            }
+        }
+        // delta 阈值合并（write lock）：serve 进程内 title 阶段写的是 delta
+        {
+            let mut ix = idx.write().unwrap();
+            if let Err(e) = ix.maybe_merge_delta() {
+                eprintln!("title indexing: delta merge failed: {e:#}");
             }
         }
         let snapshot = meta.lock().unwrap().clone();
@@ -587,9 +664,13 @@ fn index_content_inner(meta: &Arc<Mutex<Meta>>, idx: &Arc<RwLock<BigramIndex>>) 
 
     // Persist full postings to disk after content indexing completes
     {
-        let ix = idx.read().unwrap();
+        let mut ix = idx.write().unwrap();
         if let Err(e) = ix.save_postings() {
             eprintln!("content indexing: final save_postings() failed: {e:#}");
+        }
+        // serve 进程跑全量内容索引时 postings 全进了 delta —— 收尾时合并
+        if let Err(e) = ix.maybe_merge_delta() {
+            eprintln!("content indexing: final delta merge failed: {e:#}");
         }
     }
 
@@ -674,6 +755,13 @@ fn flush_batch(
         let ix = idx.read().unwrap();
         if let Err(e) = ix.save() {
             eprintln!("content indexing: idx.save() failed: {e:#}");
+        }
+    }
+    // delta 阈值合并：长内容索引运行期间也把 delta 钉在阈值内
+    {
+        let mut ix = idx.write().unwrap();
+        if let Err(e) = ix.maybe_merge_delta() {
+            eprintln!("content indexing: delta merge failed: {e:#}");
         }
     }
     update_content_flags(meta, processed);
@@ -868,6 +956,29 @@ fn process_watcher_events(
     let mut meta_changed = false;
     let mut need_embed = false;
 
+    // 从索引 + meta 移除一个（已存在但被漏斗淘汰/删除的）文件。
+    // 返回是否真的移除了。L0 与 L1 低分共用。
+    let remove_stale = {
+        let meta = meta.clone();
+        let idx = idx.clone();
+        move |rel_path: &str| -> bool {
+            let old_id = {
+                let m = meta.lock().unwrap();
+                m.files.iter().find(|f| f.rel_path == rel_path).map(|f| f.id)
+            };
+            if let Some(id) = old_id {
+                {
+                    let mut ix = idx.write().unwrap();
+                    ix.remove_file(id);
+                }
+                let mut m = meta.lock().unwrap();
+                m.files.retain(|ff| ff.id != id);
+                return true;
+            }
+            false
+        }
+    };
+
     for (path_str, action) in events {
         // Skip files inside our own data directory (log/index/lock churn
         // here would re-trigger the watcher forever — a self-feedback loop).
@@ -929,23 +1040,19 @@ fn process_watcher_events(
                 let Some(value_score) =
                     crate::density::evaluate(&rel_segments, name, &ext, size)
                 else {
-                    // L0/低分文件：若旧版本已索引过，先从索引与 meta 中移除
-                    let old_id = {
-                        let m = meta.lock().unwrap();
-                        m.files
-                            .iter()
-                            .find(|f| f.rel_path == rel_path)
-                            .map(|f| f.id)
-                    };
-                    if let Some(id) = old_id {
-                        let mut ix = idx.write().unwrap();
-                        ix.remove_file(id);
-                        let mut m = meta.lock().unwrap();
-                        m.files.retain(|ff| ff.id != id);
+                    // L0 硬排除：若旧版本已索引过，先从索引与 meta 中移除
+                    if remove_stale(&rel_path) {
                         meta_changed = true;
                     }
                     continue;
                 };
+                // L1 低分（<25）：同 L0 —— 不索引内容（含 OCR），旧的移除
+                if !crate::density::bigram_eligible(value_score) {
+                    if remove_stale(&rel_path) {
+                        meta_changed = true;
+                    }
+                    continue;
+                }
 
                 // Parse text (no locks held)
                 let text = match parser::extract_text(path) {
@@ -1020,6 +1127,10 @@ fn process_watcher_events(
         {
             let mut ix = idx.write().unwrap();
             ix.save()?;
+            // 阈值合并：防止 serve 长期运行 delta 只增不减
+            if let Err(e) = ix.maybe_merge_delta() {
+                eprintln!("watcher: delta merge failed: {e:#}");
+            }
         }
         // Save Meta (brief Meta lock)
         {

@@ -49,3 +49,5 @@ Thumbs.db
 *.swo
 *~
 .acl-recovery
+.openidea
+paseo.json

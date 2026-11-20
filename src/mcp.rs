@@ -992,10 +992,11 @@ fn tool_stats(_args: &Value, idx: Option<&BigramIndex>) -> Result<String, String
         }
     };
 
-    // Vector stats
-    let (vec_ready, vec_count) = match vector::VectorIndex::load() {
-        Ok(vi) => (!vi.vectors.is_empty(), vi.vectors.len()),
-        Err(_) => (false, 0),
+    // Vector stats — 只读 vectors.bin 头部 u64 计数（全量 load 会把 ~3GB
+    // 向量反序列化进内存，仅为拿一个计数，统计页每刷一次内存瞬时 +4GB）
+    let (vec_ready, vec_count) = match vector::vector_count_on_disk() {
+        Some(n) => (n > 0, n as usize),
+        None => (false, 0),
     };
 
     // Notes stats

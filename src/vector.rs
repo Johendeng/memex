@@ -62,6 +62,22 @@ impl VectorIndex {
     }
 }
 
+/// 只读 vectors.bin 头部 8 字节（bincode 外层 u64 = 向量条数）。
+/// stats/info 类接口专用：避免为拿一个计数把 ~3GB 向量全量反序列化进内存。
+pub fn vector_count_on_disk() -> Option<u64> {
+    let p = vector_path().ok()?;
+    if !p.exists() {
+        return None;
+    }
+    use std::io::Read;
+    let mut f = std::fs::File::open(&p).ok()?;
+    let mut hdr = [0u8; 8];
+    if f.read_exact(&mut hdr).is_err() {
+        return Some(0);
+    }
+    Some(u64::from_le_bytes(hdr))
+}
+
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
         return 0.0;

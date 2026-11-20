@@ -14,9 +14,17 @@
       <span class="card-title">重复文件清理</span>
       <div class="row between" style="margin-top:8px;align-items:center">
         <span class="muted" style="font-size:12px">{{ dupStatus }}</span>
-        <button class="btn" :disabled="dupScanning" @click="scanDups">
+        <button class="btn" :disabled="dupScanning || dupCleaning" @click="scanDups">
           {{ dupScanning ? '扫描中…' : '扫描重复' }}
         </button>
+      </div>
+
+      <!-- progress bar while scanning -->
+      <div v-if="dupScanning" class="dup-progress-wrap">
+        <div class="dup-progress-bg">
+          <div class="dup-progress-fill" :style="{ width: dupProgressPct + '%' }"></div>
+        </div>
+        <span class="dup-progress-text mono">{{ dupProgressPct }}% · {{ dupProgressLabel }}</span>
       </div>
 
       <div v-if="dupResult" style="margin-top:12px">
@@ -152,7 +160,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api.js'
 import HelpTour from '../components/HelpTour.vue'
 
@@ -233,9 +241,24 @@ const dupResult = ref(null)
 const dupScanning = ref(false)
 const dupCleaning = ref(false)
 const cleanResult = ref(null)
+let dupPollTimer = null
+const dupHashed = ref(0)
+const dupHashTotal = ref(0)
+
+const dupProgressPct = computed(() => {
+  if (!dupHashTotal.value) return 0
+  return Math.min(100, Math.round(dupHashed.value / dupHashTotal.value * 100))
+})
+const dupProgressLabel = computed(() =>
+  dupHashTotal.value ? `${dupHashed.value}/${dupHashTotal.value} 文件哈希` : '准备中…'
+)
 
 const dupStatus = computed(() => {
-  if (dupScanning.value) return '正在扫描文件哈希…'
+  if (dupScanning.value) {
+    return dupHashTotal.value
+      ? `正在扫描文件哈希… ${dupProgressPct}%`
+      : '正在扫描文件哈希…'
+  }
   if (dupResult.value) {
     const r = dupResult.value
     if (r.total_groups === 0) return '扫描完成，无重复文件'
@@ -262,17 +285,49 @@ function toggleAll(checked) {
   if (dupResult.value) dupResult.value.groups.forEach(g => g.selected = checked)
 }
 
+// Apply a cmd_dedup_scan response to UI state.
+// Response shapes (back-compatible):
+//   { scanning: true, hashed, hash_total, ... }        → scan in progress
+//   { scanning: false, from_cache: true, groups, ... } → cached result
+//   { scanning: false, groups, ... }                   → finished result
+function applyDupResponse(r) {
+  dupHashed.value = r.hashed || 0
+  dupHashTotal.value = r.hash_total || 0
+  if (r.scanning) {
+    dupScanning.value = true
+    return false // still scanning
+  }
+  dupScanning.value = false
+  if (r.groups) {
+    r.groups.forEach(g => { g.selected = false; g.expanded = false })
+    dupResult.value = r
+  }
+  return true // done
+}
+
+function startDupPolling() {
+  stopDupPolling()
+  dupPollTimer = setInterval(async () => {
+    try {
+      const r = await api.dedup.scan()
+      if (applyDupResponse(r)) stopDupPolling()
+    } catch (_) {
+      // transient error — keep polling; scan thread finishes on its own
+    }
+  }, 1000)
+}
+
+function stopDupPolling() {
+  if (dupPollTimer) { clearInterval(dupPollTimer); dupPollTimer = null }
+}
+
 async function scanDups() {
-  dupScanning.value = true
   cleanResult.value = null
   try {
     const r = await api.dedup.scan()
-    r.groups.forEach(g => { g.selected = false; g.expanded = false })
-    dupResult.value = r
+    if (!applyDupResponse(r)) startDupPolling() // scanning started → poll
   } catch (e) {
     alert('扫描失败: ' + e.message)
-  } finally {
-    dupScanning.value = false
   }
 }
 
@@ -280,6 +335,7 @@ async function cleanDups() {
   const hashes = selectedGroups.value.map(g => g.hash)
   if (!confirm(`确认删除 ${hashes.length} 组重复文件？\n将释放 ${formatBytes(selectedSavings.value)} 磁盘空间。\n此操作不可恢复！`)) return
   dupCleaning.value = true
+  stopDupPolling()
   try {
     const r = await api.dedup.clean(hashes)
     cleanResult.value = r
@@ -347,9 +403,17 @@ function barPct(dim, t) {
 
 onMounted(async () => {
   try { info.value = await api.info() } catch (_) {}
+  // Recover scan state after a page refresh: if a scan is already running
+  // server-side (or a fresh cache hit), pick it up instead of showing idle.
+  try {
+    const r = await api.dedup.scan()
+    if (!applyDupResponse(r)) startDupPolling()
+  } catch (_) {}
   await loadTagStats()
   await loadConfidence()
 })
+
+onBeforeUnmount(stopDupPolling)
 </script>
 
 <style scoped>
@@ -458,6 +522,10 @@ onMounted(async () => {
 
 /* ---- dedup styles ---- */
 .dup-summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.dup-progress-wrap { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.dup-progress-bg { flex: 1; height: 8px; background: rgba(255,255,255,0.06); border-radius: 4px; overflow: hidden; }
+.dup-progress-fill { height: 100%; background: linear-gradient(90deg, #f59e0b, #fbbf24); border-radius: 4px; transition: width 0.4s; }
+.dup-progress-text { font-size: 11px; color: #888; white-space: nowrap; }
 .dup-badge { padding: 4px 10px; border-radius: 6px; background: rgba(255,255,255,0.06); font-size: 12px; font-weight: 600; }
 .dup-badge.savings { background: #f59e0b22; color: #fbbf24; }
 .dup-list { max-height: 400px; overflow-y: auto; border: 1px solid #2a3038; border-radius: 8px; }

@@ -8,6 +8,8 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -16,7 +18,7 @@ use crate::store::{BigramIndex, Meta, TagRec};
 
 // ---- response types ----
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DupFile {
     pub file_id: i64,
     pub path: String,
@@ -24,7 +26,7 @@ pub struct DupFile {
     pub size: u64,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct DupGroup {
     pub hash: String,
     pub file_name: String,
@@ -33,7 +35,7 @@ pub struct DupGroup {
     pub savings_bytes: u64,
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ScanResult {
     pub groups: Vec<DupGroup>,
     pub total_groups: usize,
@@ -103,19 +105,23 @@ pub fn scan_files(files: &[(i64, u64, String)]) -> Result<ScanResult> {
 
     // Phase 2: compute SHA-256 only for same-size groups (dedup candidates)
     let mut hash_groups: HashMap<String, Vec<i64>> = HashMap::new();
-    for (_size, indices) in &size_groups {
-        if indices.len() < 2 {
-            continue;
-        }
-        for &i in indices {
-            let (fid, _, path) = &files[i];
-            match file_hash(path) {
-                Ok(h) => {
-                    hash_groups.entry(h).or_default().push(*fid);
-                }
-                Err(_) => continue,
+    // Publish progress: total candidates first (after size grouping), then
+    // increment as each candidate is hashed. Cheap atomics, no lock.
+    let candidates: Vec<usize> = size_groups
+        .values()
+        .flat_map(|v| v.iter().copied())
+        .filter(|&i| size_groups[&files[i].1].len() >= 2)
+        .collect();
+    reset_progress(candidates.len() as u64);
+    for &i in &candidates {
+        let (fid, _, path) = &files[i];
+        match file_hash(path) {
+            Ok(h) => {
+                hash_groups.entry(h).or_default().push(*fid);
             }
+            Err(_) => continue,
         }
+        HASH_DONE.fetch_add(1, Ordering::Relaxed);
     }
 
     // Phase 3: build DupGroups for groups with >1 copy
@@ -187,10 +193,124 @@ pub fn scan_files(files: &[(i64, u64, String)]) -> Result<ScanResult> {
     })
 }
 
-/// Legacy entry — used by clean() which already holds the lock.
+/// Legacy entry — retained for tests; cmd_dedup_scan goes through
+/// try_cached_scan / spawn_scan in httpd.rs.
 pub fn scan(meta: &Meta) -> Result<ScanResult> {
     let snap = snapshot(meta);
     scan_files(&snap)
+}
+
+// ---- shared scan state (progress + result cache, server lifetime) ----
+//
+// One scan at a time: a second cmd_dedup_scan while one is running returns
+// the live progress instead of starting a concurrent SHA-256 pass. A finished
+// scan is cached; a fingerprint of Meta (file count + last file id) detects
+// whether the index changed since, so the cache is reused (ms) or invalidated.
+
+/// Hashing progress counters for the running scan (monotonic).
+pub static HASH_DONE: AtomicU64 = AtomicU64::new(0);
+pub static HASH_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Set while exactly one background cmd_dedup_scan thread is hashing.
+pub static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub struct ScanCache {
+    /// (file_count, last_file_id, total tag count) of the Meta the cached
+    /// result was computed from. Cheap proxy for "did anything change?".
+    pub fingerprint: (u64, i64, u64),
+    pub result: ScanResult,
+}
+
+static SCAN_CACHE: Mutex<Option<ScanCache>> = Mutex::new(None);
+
+fn meta_fingerprint(meta: &Meta) -> (u64, i64, u64) {
+    (
+        meta.files.len() as u64,
+        meta.files.last().map(|f| f.id).unwrap_or(0),
+        meta.tags.len() as u64,
+    )
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScanStatus {
+    /// true while the background scan thread owns the run and the cache is
+    /// not yet fresh (its fingerprint does not match current Meta)
+    pub scanning: bool,
+    /// files hashed so far / total hash candidates (0/0 before phase 1)
+    pub hashed: u64,
+    pub hash_total: u64,
+    /// cached result fingerprint matches current Meta → result is fresh
+    pub from_cache: bool,
+    pub result: Option<ScanResult>,
+}
+
+/// Try to take the cached result if its fingerprint matches `meta`.
+pub fn try_cached_scan(meta: &Meta) -> Option<ScanResult> {
+    let guard = SCAN_CACHE.lock().ok()?;
+    match guard.as_ref() {
+        Some(c) if c.fingerprint == meta_fingerprint(meta) => Some(c.result.clone()),
+        _ => None,
+    }
+}
+
+/// Store a scan result with `meta`'s fingerprint. Called by the winning
+/// scan thread after a full scan, and by cmd_dedup_clean after its fresh
+/// scan so the cache reflects the post-clean state.
+pub fn store_scan_cache(meta: &Meta, result: ScanResult) {
+    let fp = meta_fingerprint(meta);
+    if let Ok(mut guard) = SCAN_CACHE.lock() {
+        *guard = Some(ScanCache { fingerprint: fp, result });
+    }
+}
+
+/// Current scan status for polling: cache state + live progress counters.
+/// `scanning` is true while the background scan thread owns the run and its
+/// result is not yet in the cache (covers the store-in-progress gap between
+/// "last file hashed" and "cache stored").
+pub fn scan_status(meta: &Meta) -> ScanStatus {
+    let (from_cache, result) = {
+        let guard = match SCAN_CACHE.lock() {
+            Ok(g) => g,
+            Err(_) => return ScanStatus { scanning: false, hashed: 0, hash_total: 0, from_cache: false, result: None },
+        };
+        match guard.as_ref() {
+            Some(c) if c.fingerprint == meta_fingerprint(meta) => {
+                (true, Some(c.result.clone()))
+            }
+            _ => (false, None),
+        }
+    };
+    let hashed = HASH_DONE.load(Ordering::Relaxed);
+    let hash_total = HASH_TOTAL.load(Ordering::Relaxed);
+    let scanning = !from_cache && SCAN_RUNNING.load(Ordering::Relaxed);
+    ScanStatus { scanning, hashed, hash_total, from_cache, result }
+}
+
+/// Reset progress counters — call from the thread that owns the run.
+pub fn reset_progress(total: u64) {
+    HASH_DONE.store(0, Ordering::Relaxed);
+    HASH_TOTAL.store(total, Ordering::Relaxed);
+}
+
+/// Derive the post-clean cached scan from the scan clean ran on: drop the
+/// cleaned groups, keep the rest unchanged. No re-hash, no disk reads — the
+/// surviving groups were verified moments before the deletion.
+pub fn post_clean_result(scan_result: &ScanResult, hashes: &[String]) -> ScanResult {
+    let cleaned: std::collections::HashSet<&str> =
+        hashes.iter().map(|s| s.as_str()).collect();
+    let groups: Vec<DupGroup> = scan_result
+        .groups
+        .iter()
+        .filter(|g| !cleaned.contains(g.hash.as_str()))
+        .cloned()
+        .collect();
+    let total_dup_files = groups.iter().map(|g| g.copies.len() - 1).sum();
+    let total_savings_bytes = groups.iter().map(|g| g.savings_bytes).sum();
+    ScanResult {
+        total_groups: groups.len(),
+        groups,
+        total_dup_files,
+        total_savings_bytes,
+    }
 }
 
 // ---- clean ----
@@ -278,4 +398,36 @@ pub fn clean_from_scan(
         tagged_files,
         errors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_clean_result_drops_cleaned_groups() {
+        let mk = |hash: &str, size: u64| DupGroup {
+            hash: hash.to_string(),
+            file_name: "f".to_string(),
+            copies: vec![
+                DupFile { file_id: 1, path: "a/keep.bin".to_string(), depth: 1, size },
+                DupFile { file_id: 2, path: "a/b/dup.bin".to_string(), depth: 2, size },
+            ],
+            keep_file_id: 1,
+            savings_bytes: size,
+        };
+        let scan = ScanResult {
+            groups: vec![mk("aaaa", 100), mk("bbbb", 200)],
+            total_groups: 2,
+            total_dup_files: 2,
+            total_savings_bytes: 300,
+        };
+        let cleaned = post_clean_result(&scan, &["aaaa".to_string()]);
+        assert_eq!(cleaned.total_groups, 1);
+        assert_eq!(cleaned.groups[0].hash, "bbbb");
+        assert_eq!(cleaned.total_dup_files, 1);
+        assert_eq!(cleaned.total_savings_bytes, 200);
+        // original untouched
+        assert_eq!(scan.total_groups, 2);
+    }
 }

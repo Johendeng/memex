@@ -341,6 +341,13 @@ impl BigramIndex {
     /// Magic version byte: v3 = Plan B+ (postings externalized via mmap).
     /// v2 = Plan B (postings in bincode). v1 = legacy (text in ChunkRec).
     const VERSION_V3: u8 = 0xFC;
+    /// v4 = v3 + ChunkRec.vector_ok（信息密度漏斗）。
+    /// bincode 非自描述，结构体加字段无法读旧数据，必须靠版本号区分。
+    const VERSION_V4: u8 = 0xFE;
+
+    /// postings.delta 定量合并阈值（posting 条数，≈16MB 序列化数据）。
+    /// 把 delta 的稳态内存/文件体积钉在这个量级；超了就合并回 postings.bin。
+    const DELTA_MERGE_THRESHOLD: usize = 2_000_000;
 
     pub fn load() -> Result<Self> {
         let p = index_path()?;
@@ -355,11 +362,10 @@ impl BigramIndex {
             return Self::load_bak_fallback(&p, anyhow::anyhow!("index.bin is empty (truncated write)"));
         }
 
-        if bytes[0] == Self::VERSION_V3 {
-            // Plan B+ format: index.bin = chunks + text_offsets only.
-            // Postings are in postings.bin (mmap'd) + postings.idx.
+        if bytes[0] == Self::VERSION_V4 {
+            // v4 = Plan B+ + ChunkRec.vector_ok.
             let mut idx: BigramIndex = bincode::deserialize(&bytes[1..])
-                .context("index.bin v3 deserialization failed")?;
+                .context("index.bin v4 deserialization failed")?;
             idx.rebuild_file_chunks_map();
             // Fix text_offsets if needed
             if idx.text_offsets.len() != idx.chunks.len() + 1 {
@@ -372,6 +378,65 @@ impl BigramIndex {
             // Load postings index + mmap
             idx.load_postings_disk()?;
             // Load delta (incremental postings from watcher updates)
+            idx.load_delta();
+            // delta 超阈值就立即合并回 postings.bin —— 否则每次启动都要把
+            // GB 级 delta 全量反序列化驻留内存。合并是一次性的：合并完
+            // postings.delta 文件消失，之后启动只 mmap postings.bin。
+            if let Err(e) = idx.maybe_merge_delta() {
+                eprintln!("startup delta merge failed (non-fatal): {e:#}");
+            }
+            Ok(idx)
+        } else if bytes[0] == Self::VERSION_V3 {
+            // v3 (Plan B+, pre-funnel): ChunkRec 没有 vector_ok 字段。
+            // bincode 非自描述 → 用旧结构反序列化再转换。旧数据无密度
+            // 信息，先假定 vector_ok=true，Phase-1 重扫重打分后纠正。
+            #[derive(Deserialize)]
+            struct V3Chunk {
+                file_id: i64,
+                seq: i64,
+                #[serde(default)]
+                char_len: u32,
+            }
+            #[derive(Deserialize)]
+            struct V3Index {
+                chunks: Vec<V3Chunk>,
+                #[serde(default)]
+                text_offsets: Vec<u64>,
+            }
+            let v3: V3Index = bincode::deserialize(&bytes[1..])
+                .context("index.bin v3 deserialization failed")?;
+            let mut idx = BigramIndex {
+                chunks: v3
+                    .chunks
+                    .into_iter()
+                    .map(|c| ChunkRec {
+                        file_id: c.file_id,
+                        seq: c.seq,
+                        char_len: c.char_len,
+                        vector_ok: true,
+                    })
+                    .collect(),
+                postings: HashMap::new(),
+                text_offsets: v3.text_offsets,
+                file_chunks: HashMap::new(),
+                postings_index: HashMap::new(),
+                postings_mmap: None,
+                postings_delta: HashMap::new(),
+            };
+            idx.rebuild_file_chunks_map();
+            if idx.text_offsets.len() != idx.chunks.len() + 1 {
+                let ct_path = chunks_text_path()?;
+                let file_size = std::fs::metadata(&ct_path).map(|m| m.len()).unwrap_or(0);
+                idx.text_offsets.clear();
+                idx.text_offsets.resize(idx.chunks.len() + 1, 0);
+                idx.text_offsets[idx.chunks.len()] = file_size;
+            }
+            eprintln!(
+                "index.bin v3 → v4: {} chunks (vector_ok=true 待重扫纠正)",
+                idx.chunks.len()
+            );
+            idx.save()?; // 升级存盘为 v4（postings 已外置，save 不动 postings.bin）
+            idx.load_postings_disk()?;
             idx.load_delta();
             Ok(idx)
         } else if bytes[0] == 0xFD {
@@ -423,7 +488,9 @@ impl BigramIndex {
         let bak = p.with_extension("bin.bak");
         if bak.exists() {
             let bak_bytes = std::fs::read(&bak)?;
-            if !bak_bytes.is_empty() && bak_bytes[0] == Self::VERSION_V3 {
+            if !bak_bytes.is_empty()
+                && (bak_bytes[0] == Self::VERSION_V4 || bak_bytes[0] == Self::VERSION_V3)
+            {
                 eprintln!(
                     "index.bin unusable ({cause:#}); loading index.bin.bak ({} bytes)",
                     bak_bytes.len()
@@ -440,6 +507,9 @@ impl BigramIndex {
                 }
                 idx.load_postings_disk()?;
                 idx.load_delta();
+                if let Err(e) = idx.maybe_merge_delta() {
+                    eprintln!("startup delta merge failed (non-fatal): {e:#}");
+                }
                 return Ok(idx);
             }
         }
@@ -452,7 +522,7 @@ impl BigramIndex {
         // Rotate a backup so a corrupted index.bin can self-heal on load.
         rotate_backup(&p);
         // Serialize only chunks + text_offsets (postings are #[serde(skip)])
-        let mut bytes = vec![Self::VERSION_V3];
+        let mut bytes = vec![Self::VERSION_V4];
         bytes.extend_from_slice(&bincode::serialize(self)?);
         let tmp = p.with_extension("tmp");
         std::fs::write(&tmp, &bytes)?;
@@ -488,6 +558,129 @@ impl BigramIndex {
             eprintln!("postings switched back to mmap mode");
         }
         Ok(())
+    }
+
+    /// delta 中的 posting 总数（合并阈值判据；O(bigram 数)，毫秒级）。
+    fn delta_posting_count(&self) -> usize {
+        self.postings_delta.values().map(|v| v.len()).sum()
+    }
+
+    /// delta 增长超过阈值时合并回 postings.bin。
+    ///
+    /// 背景：mmap（serve）模式下 add_file/remove_file 只写 postings_delta，
+    /// 而合并原本只发生在索引模式切换时 —— 长期运行的进程里 delta 只增不减，
+    /// 下次启动 load_delta() 又把它全量反序列化驻留内存（线上曾到
+    /// 2.6GB / 3.4 亿 posting）。此方法在写路径上按阈值定量合并。
+    pub fn maybe_merge_delta(&mut self) -> Result<bool> {
+        if self.delta_posting_count() < Self::DELTA_MERGE_THRESHOLD {
+            return Ok(false);
+        }
+        if self.postings.is_empty() && self.postings_mmap.is_none() {
+            // 无基础 postings.bin（全新索引）：delta 即全部数据，不合并。
+            return Ok(false);
+        }
+        eprintln!(
+            "delta merge: {} postings >= threshold {}, merging into postings.bin",
+            self.delta_posting_count(),
+            Self::DELTA_MERGE_THRESHOLD
+        );
+        let now = std::time::Instant::now();
+        if self.postings.is_empty() {
+            // mmap 模式：流式合并，不把基础 postings 拉回内存
+            self.merge_delta_streaming()?;
+        } else {
+            // 索引模式：HashMap 是权威数据，折叠 delta 后落盘再切回 mmap
+            self.ensure_indexing_mode();
+            self.save_postings_disk()?;
+            self.postings.clear();
+            self.postings.shrink_to_fit();
+            self.load_postings_disk()?;
+        }
+        eprintln!("delta merge done in {:.1}s", now.elapsed().as_secs_f32());
+        Ok(true)
+    }
+
+    /// 流式合并：base 直接从旧 mmap 拷到新 postings.bin，delta 追加在后面。
+    /// 结果与 get_postings() 的读取语义完全一致（base + delta）。
+    /// 不把基础 postings 物化成 HashMap，峰值内存 = 已有的 delta。
+    fn merge_delta_streaming(&mut self) -> Result<()> {
+        use std::io::{Seek, Write};
+        let pb_path = postings_path()?;
+        let idx_path = postings_idx_path()?;
+        let base_index = std::mem::take(&mut self.postings_index);
+        let mut old_mmap = self.postings_mmap.take();
+        let delta = std::mem::take(&mut self.postings_delta);
+
+        let merged: Result<()> = (|| {
+            // base 与 delta 的 key 并集（排序保证确定性，与 save_postings_disk 一致）
+            let mut keys: Vec<String> = base_index.keys().chain(delta.keys()).cloned().collect();
+            keys.sort();
+            keys.dedup();
+
+            let new_pb = pb_path.with_extension("bin.new");
+            let mut out = std::fs::File::create(&new_pb)?;
+            let mut new_index: Vec<(String, u64, u32)> = Vec::with_capacity(keys.len());
+            let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+            for bg in &keys {
+                let offset = out.stream_position()?;
+                let mut count: u64 = 0;
+                if let (Some(m), Some(&(off, cnt))) = (old_mmap.as_ref(), base_index.get(bg)) {
+                    let start = off as usize;
+                    let end = start + cnt as usize * 8;
+                    if end <= m.len() {
+                        out.write_all(&m[start..end])?;
+                        count += cnt as u64;
+                    }
+                }
+                if let Some(posts) = delta.get(bg) {
+                    buf.clear();
+                    for p in posts {
+                        buf.extend_from_slice(&p.chunk_id.to_le_bytes());
+                        buf.extend_from_slice(&p.count.to_le_bytes());
+                    }
+                    out.write_all(&buf)?;
+                    count += posts.len() as u64;
+                }
+                if count > 0 {
+                    new_index.push((bg.clone(), offset, count as u32));
+                }
+            }
+            out.flush()?;
+            drop(out);
+            let new_idx = idx_path.with_extension("idx.new");
+            std::fs::write(&new_idx, &bincode::serialize(&new_index)?)?;
+            // Windows：rename 前必须先解除旧文件的 mmap 句柄
+            old_mmap = None;
+            std::fs::rename(&new_pb, &pb_path)?;
+            std::fs::rename(&new_idx, &idx_path)?;
+            self.postings_index = new_index
+                .into_iter()
+                .map(|(b, o, c)| (b, (o, c)))
+                .collect();
+            let file = std::fs::File::open(&pb_path)?;
+            self.postings_mmap = Some(unsafe { memmap2::Mmap::map(&file)? });
+            Ok(())
+        })();
+
+        match merged {
+            Ok(()) => {
+                // delta 已折叠进 postings.bin：清掉 postings.delta 文件
+                self.save_delta();
+                eprintln!(
+                    "postings.bin rewritten (delta merged): {} bigrams, {} bytes",
+                    self.postings_index.len(),
+                    std::fs::metadata(&pb_path).map(|m| m.len()).unwrap_or(0)
+                );
+                Ok(())
+            }
+            Err(e) => {
+                // 尽力恢复内存态（rename 之前的失败不动磁盘文件）
+                self.postings_index = base_index;
+                self.postings_mmap = old_mmap;
+                self.postings_delta = delta;
+                Err(e)
+            }
+        }
     }
 
     /// Save delta postings to postings.delta file.
@@ -644,6 +837,35 @@ impl BigramIndex {
             result.extend_from_slice(delta);
         }
         result
+    }
+
+    /// All indexed bigrams containing `c` (in either position), both modes.
+    /// 单字查询用：一个 chunk 包含字符 c ⟺ 某个含 c 的 bigram 的 postings
+    /// 覆盖该 chunk（除长度 1 的孤字 chunk 外）。让单字搜索走倒排索引，
+    /// 而不是对 600 万 chunk 逐个读文件做 contains。
+    pub fn bigrams_containing(&self, c: char) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.postings.is_empty() {
+            // 索引模式：HashMap 是权威数据（delta 已在切换时折叠）
+            for bg in self.postings.keys() {
+                if bg.contains(c) {
+                    out.push(bg.clone());
+                }
+            }
+        } else {
+            // mmap 模式：base + delta（delta 中可能与 base 重复，去重）
+            for bg in self.postings_index.keys() {
+                if bg.contains(c) {
+                    out.push(bg.clone());
+                }
+            }
+            for bg in self.postings_delta.keys() {
+                if bg.contains(c) && !self.postings_index.contains_key(bg) {
+                    out.push(bg.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Number of unique bigrams (works in both modes).
