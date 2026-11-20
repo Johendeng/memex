@@ -210,8 +210,7 @@ pub fn hybrid_search(
         Vec::new()
     } else {
         // Lazy-load embedder to get query vector (model cached after first run)
-        let query_vec = crate::embed::BgeEmbedder::new()
-            .and_then(|e| e.embed_single(q));
+        let query_vec = crate::embed::shared_embedder().and_then(|e| e.embed_single(q));
         match query_vec {
             Ok(qv) => vec_idx.top_k(&qv, limit * 3),
             Err(_) => Vec::new(),
