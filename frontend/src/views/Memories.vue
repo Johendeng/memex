@@ -138,6 +138,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { marked } from 'marked'
 import { api } from '../api.js'
+import { confirmDialog, alertDialog } from '../dialog.js'
 import HelpTour from '../components/HelpTour.vue'
 
 const tourSteps = [
@@ -258,12 +259,13 @@ async function saveKv() {
 }
 
 async function deleteKv(m) {
-  if (!confirm(`确定删除记忆「${m.key}」？`)) return
+  const ok = await confirmDialog(`确定删除记忆「${m.key}」？`, { title: '删除记忆', confirmText: '删除', danger: true })
+  if (!ok) return
   try {
     await api.memory.delete(m.key, m.namespace || '')
     await loadKv()
   } catch (e) {
-    alert('删除失败: ' + e.message)
+    await alertDialog('删除失败: ' + e.message)
   }
 }
 
@@ -318,13 +320,14 @@ async function readNote(n) {
 }
 
 async function deleteNote(n) {
-  if (!confirm(`确定删除笔记「${n.name}」？`)) return
+  const ok = await confirmDialog(`确定删除笔记「${n.name}」？`, { title: '删除笔记', confirmText: '删除', danger: true })
+  if (!ok) return
   try {
     await api.notes.delete(n.name)
     if (noteViewing.value?.name === n.name) noteViewing.value = null
     await loadNotes()
   } catch (e) {
-    alert('删除失败: ' + e.message)
+    await alertDialog('删除失败: ' + e.message)
   }
 }
 

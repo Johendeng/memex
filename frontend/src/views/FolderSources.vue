@@ -44,6 +44,7 @@
 <script setup>
 import { ref, onMounted } from 'vue'
 import { api } from '../api.js'
+import { confirmDialog } from '../dialog.js'
 
 const folders = ref([])
 const newPath = ref('')
@@ -144,7 +145,8 @@ async function browse() {
   }
 }
 async function remove(id) {
-  if (!confirm('移除文件源将同步删除关联的索引数据，剩余文件源将自动重新索引。确认移除？')) return
+  const ok = await confirmDialog('移除文件源将同步删除关联的索引数据，剩余文件源将自动重新索引。确认移除？', { title: '移除文件源', confirmText: '移除', danger: true })
+  if (!ok) return
   busy.value = true
   status.value = '正在移除并重新索引…'
   statusType.value = 'info'

@@ -20,7 +20,10 @@
       <h1 class="page-title">{{ title }}</h1>
       <router-view />
     </main>
+    <!-- Global in-app dialog (confirm/alert; wry WebView2 has no native JS dialogs) -->
+    <ConfirmDialog />
     <!-- Background task progress bar (global, bottom-fixed) -->
+
     <div v-if="taskBar.visible" class="ocr-progress-bar">
       <div class="ocr-progress-inner">
         <span class="ocr-icon">{{ taskBar.icon }}</span>
@@ -39,6 +42,7 @@
 import { computed, onMounted, onUnmounted, reactive } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from './api.js'
+import ConfirmDialog from './components/ConfirmDialog.vue'
 
 const route = useRoute()
 const nav = [

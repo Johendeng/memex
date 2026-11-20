@@ -162,6 +162,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api.js'
+import { confirmDialog, alertDialog } from '../dialog.js'
 import HelpTour from '../components/HelpTour.vue'
 
 const tourSteps = [
@@ -327,22 +328,28 @@ async function scanDups() {
     const r = await api.dedup.scan()
     if (!applyDupResponse(r)) startDupPolling() // scanning started → poll
   } catch (e) {
-    alert('扫描失败: ' + e.message)
+    await alertDialog('扫描失败: ' + e.message)
   }
 }
 
 async function cleanDups() {
   const hashes = selectedGroups.value.map(g => g.hash)
-  if (!confirm(`确认删除 ${hashes.length} 组重复文件？\n将释放 ${formatBytes(selectedSavings.value)} 磁盘空间。\n此操作不可恢复！`)) return
+  const ok = await confirmDialog(
+    `确认删除 ${hashes.length} 组重复文件？\n将释放 ${formatBytes(selectedSavings.value)} 磁盘空间。\n此操作不可恢复！`,
+    { title: '清理重复文件', confirmText: '删除', danger: true }
+  )
+  if (!ok) return
   dupCleaning.value = true
   stopDupPolling()
   try {
     const r = await api.dedup.clean(hashes)
-    cleanResult.value = r
+    // Refresh the scan first (scanDups clears cleanResult), then show the
+    // clean result — the old order nulled it before it ever rendered.
     await scanDups()
+    cleanResult.value = r
     try { info.value = await api.info() } catch (_) {}
   } catch (e) {
-    alert('清理失败: ' + e.message)
+    await alertDialog('清理失败: ' + e.message)
   } finally {
     dupCleaning.value = false
   }
