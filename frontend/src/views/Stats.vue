@@ -257,7 +257,7 @@ const dupProgressLabel = computed(() =>
 const dupStatus = computed(() => {
   if (dupScanning.value) {
     return dupHashTotal.value
-      ? `正在扫描文件哈希… ${dupProgressPct}%`
+      ? `正在扫描文件哈希… ${dupProgressPct.value}%`
       : '正在扫描文件哈希…'
   }
   if (dupResult.value) {
