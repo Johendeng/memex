@@ -99,6 +99,45 @@ await page.waitForTimeout(600)
 check('索引更新结束：结果恢复正常', (await page.locator('.dup-badge').first().textContent()).includes('1'))
 check('索引更新结束：过期提示消失', (await page.locator('.dup-badge.stale').count()) === 0)
 
+// 4. A completed scan returning EMPTY groups must REPLACE the previous
+//    result (e.g. all dups cleaned) — the old groups must not linger.
+//    This is the auto-review scenario: stale responses keep the old
+//    result, but normal empty responses must clear it.
+const mkGroup = () => ({
+  hash: 'deadbeef', file_name: 'report.pdf', savings_bytes: 1024,
+  copies: [
+    { file_id: 1, path: 'C:/keep/report.pdf', depth: 2, size: 1024 },
+    { file_id: 2, path: 'C:/keep/a/report.pdf', depth: 3, size: 1024 },
+  ],
+})
+let respGroups = [mkGroup()]
+await page.route('**/api', async (route) => {
+  const body = route.request().postDataJSON()
+  let resp = {}
+  switch (body.cmd) {
+    case 'cmd_info': resp = { files: 3, chunks: 30, bigrams: 300, folders: 1, total_bytes: 12345, ext_dist: {} }; break
+    case 'cmd_tags_dims': resp = { dims: [] }; break
+    case 'cmd_confidence_list': resp = { records: [], stats: {} }; break
+    case 'cmd_dedup_scan':
+      resp = {
+        scanning: false, from_cache: true, stale: false, index_updating: false,
+        hashed: 0, hash_total: 0,
+        groups: respGroups, total_groups: respGroups.length,
+        total_dup_files: respGroups.length, total_savings_bytes: respGroups.length ? 1024 : 0,
+      }
+      break
+    default: resp = {}
+  }
+  await route.fulfill({ json: resp })
+})
+respGroups = []
+await page.click('button:has-text("扫描重复")')
+await page.waitForTimeout(600)
+check('正常完成且无重复：旧结果被清除（显示「未发现重复文件」）',
+  (await page.locator('text=未发现重复文件').count()) === 1,
+  '（若失败 = 旧重复组残留，被当作当前结果展示）')
+check('正常完成且无重复：过期提示不出现', (await page.locator('.dup-badge.stale').count()) === 0)
+
 await browser.close()
 if (failed) { console.log(`\nFAILED: ${failed}`); process.exit(1) }
 console.log('\nALL PASSED')

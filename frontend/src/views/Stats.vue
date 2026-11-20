@@ -310,17 +310,21 @@ function applyDupResponse(r) {
     return false // still scanning
   }
   dupScanning.value = false
-  if (r.groups && r.groups.length) {
+  if (r.stale && dupResult.value && dupResult.value.groups?.length) {
+    // Stale cache (with or without groups) while the index updates: keep
+    // the previous full result on screen, marked stale — degrading to
+    // empty was the bug.
+    dupStale.value = true
+    return true // done — previous result kept
+  }
+  // Normal completed response (fresh cache or fresh scan, possibly an
+  // EMPTY groups array) must replace the displayed result — otherwise an
+  // outdated list would linger as if it were current.
+  if (r.groups) {
     r.groups.forEach(g => { g.selected = false; g.expanded = false })
     dupResult.value = r
-    dupStale.value = !!r.stale
-  } else if (r.stale && dupResult.value && dupResult.value.groups?.length) {
-    // Empty-but-stale while the index updates: keep the previous full
-    // result on screen (marked stale) — degrading to empty was the bug.
-    dupStale.value = true
-  } else {
-    dupStale.value = !!r.stale
   }
+  dupStale.value = false
   return true // done
 }
 
