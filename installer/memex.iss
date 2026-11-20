@@ -1,6 +1,6 @@
 ; Memex — Guided Installer (Inno Setup)
 ; Build: ISCC.exe memex.iss
-; Output: C:\workspace\my_project\memex\installer\Output\Memex-Setup-1.2.1.exe
+; Output: C:\workspace\my_project\memex\installer\Output\Memex-Setup-1.3.0.exe
 ;
 ; Target directory: C:\Memex\
 ; Structure:
