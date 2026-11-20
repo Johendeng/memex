@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 
 use crate::store::{BigramIndex, Meta, TagRec};
 
+#[cfg(test)]
+use crate::store::{ConfidenceRec, FileRec, FolderRec};
+
 // ---- response types ----
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -214,20 +217,57 @@ pub static HASH_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub struct ScanCache {
-    /// (file_count, last_file_id, total tag count) of the Meta the cached
-    /// result was computed from. Cheap proxy for "did anything change?".
-    pub fingerprint: (u64, i64, u64),
+    /// Fingerprint of the Meta snapshot the cached result was computed from
+    /// (see `meta_fingerprint`). Detects "did anything scan-relevant change?".
+    pub fingerprint: ScanFp,
     pub result: ScanResult,
 }
 
 static SCAN_CACHE: Mutex<Option<ScanCache>> = Mutex::new(None);
 
-fn meta_fingerprint(meta: &Meta) -> (u64, i64, u64) {
-    (
-        meta.files.len() as u64,
-        meta.files.last().map(|f| f.id).unwrap_or(0),
-        meta.tags.len() as u64,
-    )
+/// Fingerprint of the parts of Meta that affect a dedup scan:
+/// (file_count, multiset hash of every (file_id, size) pair).
+/// Deliberately insensitive to everything else — embedding, tag edits and
+/// confidence reports rewrite meta.json frequently and reorder `files`
+/// without changing any (file_id, size) pair, and must NOT invalidate the
+/// scan cache (they once did, via (files.len, last file_id, tags.len): a
+/// reorder alone changed "last file_id" and wiped the cache every few
+/// seconds during embedding).
+pub type ScanFp = (u64, u64);
+
+pub fn meta_fingerprint(meta: &Meta) -> ScanFp {
+    // Multiset hash of (id, size) pairs: per-element hash summed mod 2^64 —
+    // order-independent (index rebuilds reorder `files`), duplicates don't
+    // cancel (unlike XOR), O(files), ~1ms for 1M entries.
+    let mut count = 0u64;
+    let mut acc: u64 = 0;
+    for f in &meta.files {
+        // FNV-1a of the pair, then splitmix64 finalizer for strong avalanche,
+        // so sums of similar elements differ and stay well distributed.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h = (h ^ (f.id as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+        h = (h ^ f.size).wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        acc = acc.wrapping_add(h);
+        count += 1;
+    }
+    // Deliberately NO tag-count term: auto-tagging (memories) and dedup clean
+    // tags rewrite `tags` continuously without touching any (id, size) pair.
+    // A clean also removes files, which changes the multiset on its own.
+    (count, acc)
+}
+
+/// Is the index currently being rewritten (embedding or reindexing)?
+/// While true, meta.json churns and a fresh scan's cache would be
+/// invalidated almost immediately — callers serve the cache (fresh or
+/// stale) instead of degrading to empty results.
+pub fn index_updating() -> bool {
+    crate::embed::EMBED_IN_PROGRESS.load(Ordering::Relaxed)
+        || crate::indexer::PROGRESS_PHASE.load(Ordering::Relaxed) != 0
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -240,6 +280,10 @@ pub struct ScanStatus {
     pub hash_total: u64,
     /// cached result fingerprint matches current Meta → result is fresh
     pub from_cache: bool,
+    /// result is a stale cache (fingerprint mismatch), served because the
+    /// index is being updated (embedding/reindex) and a fresh scan would be
+    /// invalidated in seconds — the UI marks it "结果可能过期"
+    pub stale: bool,
     pub result: Option<ScanResult>,
 }
 
@@ -252,11 +296,29 @@ pub fn try_cached_scan(meta: &Meta) -> Option<ScanResult> {
     }
 }
 
-/// Store a scan result with `meta`'s fingerprint. Called by the winning
-/// scan thread after a full scan, and by cmd_dedup_clean after its fresh
-/// scan so the cache reflects the post-clean state.
+/// Peek at the cached result regardless of freshness, with its staleness.
+/// Used while the index is being updated (embedding/reindex): the cached
+/// result's fingerprint rarely still matches under the churn, but the data
+/// it was computed from is still the last full snapshot — serving it marked
+/// `stale` beats degrading to "no results" until the update finishes.
+pub fn peek_cached_scan(meta: &Meta) -> Option<(ScanResult, bool)> {
+    let guard = SCAN_CACHE.lock().ok()?;
+    guard.as_ref().map(|c| (c.result.clone(), c.fingerprint != meta_fingerprint(meta)))
+}
+
+/// Store a scan result with `meta`'s current fingerprint. Called by
+/// cmd_dedup_clean after its fresh scan so the cache reflects the
+/// post-clean state.
 pub fn store_scan_cache(meta: &Meta, result: ScanResult) {
-    let fp = meta_fingerprint(meta);
+    store_scan_cache_fp(meta_fingerprint(meta), result);
+}
+
+/// Store a scan result with the fingerprint of the meta SNAPSHOT it was
+/// computed from. Called by the background scan thread: the fingerprint
+/// must be taken under the same lock as the snapshot (before the possibly
+/// minutes-long hash phase), so concurrent meta rewrites can't key the
+/// result to a meta it never saw.
+pub fn store_scan_cache_fp(fp: ScanFp, result: ScanResult) {
     if let Ok(mut guard) = SCAN_CACHE.lock() {
         *guard = Some(ScanCache { fingerprint: fp, result });
     }
@@ -265,24 +327,27 @@ pub fn store_scan_cache(meta: &Meta, result: ScanResult) {
 /// Current scan status for polling: cache state + live progress counters.
 /// `scanning` is true while the background scan thread owns the run and its
 /// result is not yet in the cache (covers the store-in-progress gap between
-/// "last file hashed" and "cache stored").
+/// "last file hashed" and "cache stored"). While the index is being updated
+/// (embedding/reindex), a fingerprint-mismatching cache is served stale
+/// instead of dropped, so polling keeps the last full result on screen.
 pub fn scan_status(meta: &Meta) -> ScanStatus {
-    let (from_cache, result) = {
+    let (from_cache, stale, result) = {
         let guard = match SCAN_CACHE.lock() {
             Ok(g) => g,
-            Err(_) => return ScanStatus { scanning: false, hashed: 0, hash_total: 0, from_cache: false, result: None },
+            Err(_) => return ScanStatus { scanning: false, hashed: 0, hash_total: 0, from_cache: false, stale: false, result: None },
         };
         match guard.as_ref() {
-            Some(c) if c.fingerprint == meta_fingerprint(meta) => {
-                (true, Some(c.result.clone()))
+            Some(c) => {
+                let fresh = c.fingerprint == meta_fingerprint(meta);
+                (fresh, !fresh, Some(c.result.clone()))
             }
-            _ => (false, None),
+            _ => (false, false, None),
         }
     };
     let hashed = HASH_DONE.load(Ordering::Relaxed);
     let hash_total = HASH_TOTAL.load(Ordering::Relaxed);
     let scanning = !from_cache && SCAN_RUNNING.load(Ordering::Relaxed);
-    ScanStatus { scanning, hashed, hash_total, from_cache, result }
+    ScanStatus { scanning, hashed, hash_total, from_cache, stale, result }
 }
 
 /// Reset progress counters — call from the thread that owns the run.
@@ -403,6 +468,131 @@ pub fn clean_from_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::TagRec;
+
+    fn mk_meta() -> Meta {
+        Meta {
+            folders: vec![FolderRec { id: 1, path: "C:/t".to_string(), added_at: "0".to_string() }],
+            files: (1..=3)
+                .map(|i| FileRec {
+                    id: i,
+                    folder_id: 1,
+                    rel_path: format!("f{i}.bin"),
+                    ext: "bin".to_string(),
+                    size: (i as u64) * 10,
+                    mtime: 0,
+                    content_indexed: true,
+                    value_score: 50,
+                })
+                .collect(),
+            next_folder_id: 2,
+            next_file_id: 4,
+            filter_rules: crate::filter::FilterRules::default(),
+            tags: vec![],
+            confidence: vec![],
+            dup_counts: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn fingerprint_stable_across_reorders_and_tag_edits() {
+        let m = mk_meta();
+        let fp = meta_fingerprint(&m);
+        // Reordering files (index rebuild does this) must not invalidate.
+        let mut reordered = m.clone();
+        reordered.files.reverse();
+        assert_eq!(meta_fingerprint(&reordered), fp);
+        // Tag/confidence/dup_count churn (embedding-era rewrites) must not
+        // invalidate: the old (files.len, last file_id, tags.len) flipped on
+        // every reorder and every tag push — including via its tags.len term.
+        let mut tagged = m.clone();
+        tagged.tags.push(TagRec {
+            file_id: 1,
+            dim: "重要度".to_string(),
+            value: "高频·2份".to_string(),
+            source: "dedup".to_string(),
+            by_agent: None,
+            note: None,
+            at: "0".to_string(),
+        });
+        tagged.confidence.push(crate::store::ConfidenceRec {
+            file_id: 2,
+            score: 0.9,
+            at: "0".to_string(),
+            status: "verified".to_string(),
+            note: None,
+        });
+        tagged.dup_counts.insert(1, 2);
+        assert_eq!(meta_fingerprint(&tagged), fp);
+        // value_score rewrites (funnel) must not invalidate.
+        let mut scored = m.clone();
+        scored.files[0].value_score = 99;
+        assert_eq!(meta_fingerprint(&scored), fp);
+    }
+
+    #[test]
+    fn fingerprint_invalidates_on_file_change() {
+        let m = mk_meta();
+        let fp = meta_fingerprint(&m);
+        // A removed file changes the set → invalidate.
+        let mut removed = m.clone();
+        removed.files.pop();
+        assert_ne!(meta_fingerprint(&removed), fp);
+        // A size change changes the set → invalidate.
+        let mut resized = m.clone();
+        resized.files[0].size += 1;
+        assert_ne!(meta_fingerprint(&resized), fp);
+        // A swapped-in file with the same (id, size) — the real-world case:
+        // rebuild assigns fresh ids → invalidate.
+        let mut rebuilt = m.clone();
+        for f in &mut rebuilt.files {
+            f.id += 100;
+        }
+        assert_ne!(meta_fingerprint(&rebuilt), fp);
+    }
+
+    #[test]
+    fn fingerprint_rebuild_same_ids_same_sizes() {
+        let m = mk_meta();
+        let fp = meta_fingerprint(&m);
+        let mut rebuilt = m.clone();
+        rebuilt.files[0].content_indexed = false; // phase-1 reindex flip
+        rebuilt.files[2].mtime = 123;            // mtime refresh
+        // same id+size set under different order → stable
+        rebuilt.files.swap(0, 2);
+        assert_eq!(meta_fingerprint(&rebuilt), fp);
+    }
+
+    #[test]
+    fn stale_cache_is_served_via_peek_and_scan_status() {
+        let m = mk_meta();
+        let result = ScanResult {
+            groups: vec![],
+            total_groups: 0,
+            total_dup_files: 0,
+            total_savings_bytes: 0,
+        };
+        store_scan_cache(&m, result);
+        // Fresh: exact fingerprint → not stale.
+        let (_, stale) = peek_cached_scan(&m).unwrap();
+        assert!(!stale);
+        let st = scan_status(&m);
+        assert!(st.from_cache);
+        assert!(!st.stale);
+        assert!(st.result.is_some());
+        // File changed: fingerprint mismatch → peek still serves, marked stale.
+        let mut m2 = mk_meta();
+        m2.files.pop();
+        let (r, stale) = peek_cached_scan(&m2).unwrap();
+        assert!(stale);
+        assert_eq!(r.total_groups, 0);
+        let st = scan_status(&m2);
+        assert!(!st.from_cache);
+        assert!(st.stale);
+        assert!(st.result.is_some());
+        // try_cached_scan (strict) still refuses a mismatched cache.
+        assert!(try_cached_scan(&m2).is_none());
+    }
 
     #[test]
     fn post_clean_result_drops_cleaned_groups() {

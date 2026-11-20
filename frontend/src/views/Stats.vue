@@ -32,6 +32,7 @@
           <span class="dup-badge">{{ dupResult.total_groups }} 组重复</span>
           <span class="dup-badge">{{ dupResult.total_dup_files }} 个冗余副本</span>
           <span class="dup-badge savings">可释放 {{ formatBytes(dupResult.total_savings_bytes) }}</span>
+          <span v-if="dupStale" class="dup-badge stale" title="索引正在更新（向量生成/重建索引），期间未重新扫描，以下结果基于上一次完整扫描">⚠ 索引更新中 · 结果可能过期</span>
         </div>
         <div v-else class="muted" style="padding:12px 0;font-size:13px">未发现重复文件 ✅</div>
 
@@ -245,6 +246,10 @@ const cleanResult = ref(null)
 let dupPollTimer = null
 const dupHashed = ref(0)
 const dupHashTotal = ref(0)
+// Result was served from a stale cache while the index is being updated
+// (embedding/reindex rewriting meta) — shown with a warning badge.
+const dupStale = ref(false)
+const dupIndexUpdating = ref(false)
 
 const dupProgressPct = computed(() => {
   if (!dupHashTotal.value) return 0
@@ -265,6 +270,7 @@ const dupStatus = computed(() => {
     if (r.total_groups === 0) return '扫描完成，无重复文件'
     return `扫描完成：${r.total_groups} 组重复，可释放 ${formatBytes(r.total_savings_bytes)}`
   }
+  if (dupIndexUpdating.value) return '索引更新中，扫描暂不可用'
   return '点击扫描检测重复文件'
 })
 
@@ -291,17 +297,29 @@ function toggleAll(checked) {
 //   { scanning: true, hashed, hash_total, ... }        → scan in progress
 //   { scanning: false, from_cache: true, groups, ... } → cached result
 //   { scanning: false, groups, ... }                   → finished result
+// New in this version (index-update concurrency):
+//   { stale: true, index_updating: true, groups }      → cached result served
+//     while the index is being rewritten (embedding/reindex); the old result
+//     is KEPT on screen with a "结果可能过期" badge instead of being wiped.
 function applyDupResponse(r) {
   dupHashed.value = r.hashed || 0
   dupHashTotal.value = r.hash_total || 0
+  dupIndexUpdating.value = !!r.index_updating
   if (r.scanning) {
     dupScanning.value = true
     return false // still scanning
   }
   dupScanning.value = false
-  if (r.groups) {
+  if (r.groups && r.groups.length) {
     r.groups.forEach(g => { g.selected = false; g.expanded = false })
     dupResult.value = r
+    dupStale.value = !!r.stale
+  } else if (r.stale && dupResult.value && dupResult.value.groups?.length) {
+    // Empty-but-stale while the index updates: keep the previous full
+    // result on screen (marked stale) — degrading to empty was the bug.
+    dupStale.value = true
+  } else {
+    dupStale.value = !!r.stale
   }
   return true // done
 }
@@ -535,6 +553,7 @@ onBeforeUnmount(stopDupPolling)
 .dup-progress-text { font-size: 11px; color: #888; white-space: nowrap; }
 .dup-badge { padding: 4px 10px; border-radius: 6px; background: rgba(255,255,255,0.06); font-size: 12px; font-weight: 600; }
 .dup-badge.savings { background: #f59e0b22; color: #fbbf24; }
+.dup-badge.stale { background: #ef44441f; color: #f87171; font-weight: 500; }
 .dup-list { max-height: 400px; overflow-y: auto; border: 1px solid #2a3038; border-radius: 8px; }
 .dup-group { border-bottom: 1px solid #2a3038; }
 .dup-group:last-child { border-bottom: none; }

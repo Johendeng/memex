@@ -794,13 +794,34 @@ fn dispatch(
         // — no concurrent SHA-256 passes), serves the cached result when the
         // index has not changed (ms instead of a full re-scan), and reports
         // hashing progress so the UI can show a progress bar.
+        // While the index is being UPDATED (embedding/reindex rewriting
+        // meta.json), it serves the cached result even when stale (marked so
+        // the UI can warn) — a fresh scan there would be invalidated within
+        // seconds and the panel would degrade to empty every few seconds.
         "cmd_dedup_scan" => {
-            // 1. Fresh cached result? (fingerprint matches current Meta)
+            let idx_updating = crate::dedup::index_updating();
+            // 1. Cached result? Fresh (fingerprint matches) always; stale when
+            //    the index is being updated (nothing scan-relevant changed —
+            //    the mismatch is only fingerprint churn from the update).
             {
                 let m = meta.lock().unwrap();
-                if let Some(r) = crate::dedup::try_cached_scan(&m) {
+                if idx_updating {
+                    if let Some((r, stale)) = crate::dedup::peek_cached_scan(&m) {
+                        return Ok(serde_json::json!( {
+                            "scanning": false, "from_cache": true, "stale": stale,
+                            "index_updating": true,
+                            "hashed": 0, "hash_total": 0,
+                            "groups": r.groups, "total_groups": r.total_groups,
+                            "total_dup_files": r.total_dup_files,
+                            "total_savings_bytes": r.total_savings_bytes,
+                        } ));
+                    }
+                    // No cache yet while updating → fall through to start a
+                    // scan only if none is running (progress still works).
+                } else if let Some(r) = crate::dedup::try_cached_scan(&m) {
                     return Ok(serde_json::json!( {
-                        "scanning": false, "from_cache": true,
+                        "scanning": false, "from_cache": true, "stale": false,
+                        "index_updating": false,
                         "hashed": 0, "hash_total": 0,
                         "groups": r.groups, "total_groups": r.total_groups,
                         "total_dup_files": r.total_dup_files,
@@ -824,18 +845,18 @@ fn dispatch(
             crate::dedup::SCAN_RUNNING.store(true, Ordering::Relaxed);
             let meta2 = meta.clone();
             std::thread::spawn(move || {
-                let result = {
-                    // Snapshot under lock (instant), hash off-lock
-                    let snap = {
-                        let m = meta2.lock().unwrap();
-                        crate::dedup::snapshot(&m)
-                    };
-                    crate::dedup::scan_files(&snap)
+                // Snapshot AND fingerprint under the same lock so the stored
+                // cache is never keyed to a later (different) meta.
+                let (snap, fp) = {
+                    let m = meta2.lock().unwrap();
+                    (crate::dedup::snapshot(&m), crate::dedup::meta_fingerprint(&m))
                 };
-                match result {
+                // Hash off-lock (SHA-256 over all same-size candidates).
+                match crate::dedup::scan_files(&snap) {
                     Ok(r) => {
-                        let m = meta2.lock().unwrap();
-                        crate::dedup::store_scan_cache(&m, r);
+                        // No meta lock needed: the cache is keyed by the
+                        // pre-computed snapshot fingerprint.
+                        crate::dedup::store_scan_cache_fp(fp, r);
                     }
                     Err(e) => eprintln!("dedup scan failed: {e:#}"),
                 }
@@ -843,7 +864,8 @@ fn dispatch(
             });
             // Return immediately: scanning started, progress at 0
             serde_json::json!( {
-                "scanning": true, "from_cache": false,
+                "scanning": true, "from_cache": false, "stale": false,
+                "index_updating": idx_updating,
                 "hashed": 0, "hash_total": 0,
                 "groups": [], "total_groups": 0,
                 "total_dup_files": 0, "total_savings_bytes": 0,
