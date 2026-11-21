@@ -399,7 +399,7 @@ pub fn run_mode_selector() -> Result<()> {
     let exit_flag_ipc = exit_flag.clone();
 
     let webview = WebViewBuilder::new(&window)
-        .with_html(MODE_SELECTOR_HTML)
+        .with_html(MODE_SELECTOR_HTML.replace("{VERSION}", VERSION))
         .with_ipc_handler(move |req| {
             let body = req.body();
             let exe = std::env::current_exe().unwrap_or_default();
@@ -573,6 +573,10 @@ pub fn run_mode_selector() -> Result<()> {
     Ok(())
 }
 
+/// Compiled-in version, from Cargo.toml — the mode selector footer and any
+/// other user-facing spots must never carry a stale hardcoded number again.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Embedded HTML for the mode selector window.
 const MODE_SELECTOR_HTML: &str = r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -677,7 +681,7 @@ const MODE_SELECTOR_HTML: &str = r#"<!DOCTYPE html>
       <div class="mem std">~390MB</div>
     </div>
   </div>
-  <div class="footer">Memex v1.2.1 · 本地知识库</div>
+  <div class="footer">Memex v{VERSION} · 本地知识库</div>
   <script>
     function choose(mode) {
       document.body.style.pointerEvents = 'none';
