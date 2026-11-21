@@ -421,7 +421,15 @@ pub fn clean_from_scan(
                     idx.remove_file(dup.file_id);
                 }
                 Err(e) => {
-                    errors.push(format!("删除失败 {}: {e}", dup.path));
+                    // Windows os error 5 (拒绝访问) is common on conda pkgs
+                    // (hard-linked, Users ACL is RX) and system dirs — explain
+                    // why instead of a bare "access denied".
+                    let hint = match e.raw_os_error() {
+                        Some(5) => "（无删除权限：文件或目录 ACL 只读，常见于 miniconda pkgs / 系统目录，可忽略）",
+                        Some(32) => "（文件被占用，关闭相关程序后重试）",
+                        _ => "",
+                    };
+                    errors.push(format!("删除失败 {}: {e} {hint}", dup.path));
                 }
             }
         }
