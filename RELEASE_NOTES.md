@@ -1,3 +1,105 @@
+# v1.3.0 — 信息密度漏斗 / Information-Density Funnel
+
+> 零配置三层文件选择、向量重建 CPU 大幅下降、重复文件清理全面可用、索引格式 v4——本版本主打「装完即用，不打扰你的电脑」。
+
+---
+
+## 中文
+
+### 🫧 信息密度漏斗（本轮主打）
+
+- **三层文件选择，零配置默认启用**：L0 硬排除（目录/文件名/体积）→ L1 打分（扩展名先验、路径语义、深度惩罚）→ 关键词索引门槛 ≥25 分、语义向量门槛 ≥65 分
+- 垃圾文件（缓存、构建产物、依赖包、二进制大文件）自动不进索引，首次全盘扫描快得多
+- 新增 `memex why <path>` CLI 与 HTTP `cmd_why` / `cmd_filtered_list`：随时查一个文件为什么被收/被滤
+- 设置页新增只读密度卡片，直观展示漏斗过滤效果
+
+### ⚡ 向量重建 CPU 修复
+
+- 绕过 fastembed 直用 onnxruntime，线程数可配置（`MEMEX_EMBED_THREADS`，默认 2）
+- 32 核机器上 CPU 峰值从 ~26 核降到 ~2 核（2761% → 205%），重建期间不再卡其他软件
+- 向量输出与修复前逐字节一致，**存量 vectors.bin 无需重建**，语义搜索结果不变
+- 每次搜索重建 91MB ONNX 会话的问题一并修复（进程级缓存），搜索更快
+
+### 🧹 重复文件清理（全面可用）
+
+- 后台扫描改为 start-and-poll 模式（单后台线程 + 结果缓存），扫描期间界面不卡
+- 向量生成/重索引并发时缓存不再被反复失效：指纹改为多重集哈希，只有文件集合真正变化才失效
+- 索引更新期间保留旧结果并显示「⚠ 索引更新中 · 结果可能过期」徽标；清理完重扫正确显示「未发现重复文件」
+- 清理确认/提示改用应用内对话框——修复桌面壳（wry/WebView2）下原生 confirm 静默失效导致「点清理没反应」的问题，删记忆/删笔记等全部确认框同步修复
+- 删除失败的错误提示补充中文常见原因（无删除权限如 conda pkgs / 系统目录、文件被占用），可放心忽略的失败一目了然
+
+### 📦 索引格式 v4
+
+- `ChunkRec.vector_ok` 字段落地：被密度漏斗滤掉的文件不做向量，索引更小
+- v3 索引自动兼容读取，重扫后升级，无需手动迁移
+- postings 增量超 200 万条自动合并回主索引，长期增量不膨胀
+- 统计页向量计数改为只读 8 字节头（不再全量加载 3GB 向量文件）
+
+### 🐛 其他修复
+
+- 启动模式选择页 footer 版本号改为编译期注入（不再随发版漏改）
+- dedup 扫描中百分比显示 `[object Object]%` 的渲染错误
+
+### 📦 安装包
+
+| 平台 | 文件 | 说明 |
+|------|------|------|
+| Windows | `Memex-Setup-1.3.0.exe` | Inno Setup 安装程序，x86_64 |
+
+### 📝 许可
+
+Apache-2.0 · Copyright 2026 JohenDeng
+
+---
+
+## English
+
+### 🫧 Information-Density Funnel (Highlight of This Release)
+
+- **Three-tier file selection, zero-config by default**: L0 hard exclusion (dir/name/size) → L1 scoring (extension prior, path semantics, depth penalty) → thresholds of ≥25 for keyword indexing and ≥65 for semantic vectors
+- Junk files (caches, build artifacts, dependency folders, large binaries) stay out of the index automatically — first full-disk scans are much faster
+- New `memex why <path>` CLI plus HTTP `cmd_why` / `cmd_filtered_list`: find out exactly why any file was indexed or filtered
+- Read-only density card on the Settings page shows the funnel's effect at a glance
+
+### ⚡ Vector Rebuild CPU Fix
+
+- Bypasses fastembed and uses onnxruntime directly, with a configurable thread count (`MEMEX_EMBED_THREADS`, default 2)
+- CPU peak on a 32-core machine drops from ~26 cores to ~2 (2761% → 205%) — no more freezing other apps during rebuilds
+- Vector output is byte-identical to before: **existing vectors.bin needs no rebuild**, semantic search results unchanged
+- Also fixes the per-search reconstruction of the 91MB ONNX session (now cached at process level) — faster searches
+
+### 🧹 Duplicate File Cleanup (Fully Usable)
+
+- Background scanning is now start-and-poll (single background thread + result cache) — no more UI freezes during scans
+- Scan cache no longer invalidated repeatedly during concurrent embedding/reindexing: the fingerprint is now a multiset hash that only changes when the actual file set changes
+- While the index is updating, previous results are kept with a "⚠ Index updating · results may be stale" badge; after cleaning everything, a rescan correctly shows "No duplicates found"
+- Confirmation dialogs moved in-app — fixes silent native `confirm()` failures in the desktop shell (wry/WebView2) that made the cleanup button appear dead; delete-memory/delete-note confirmations fixed as well
+- Deletion failures now show common causes in Chinese (no delete permission e.g. conda pkgs / system dirs, file in use) so ignorable failures are obvious
+
+### 📦 Index Format v4
+
+- New `ChunkRec.vector_ok` field: files filtered by the density funnel skip vector generation — smaller index
+- v3 indexes load transparently and upgrade on rescan; no manual migration
+- Delta postings auto-merge back into the main index past 2M entries — no long-term bloat
+- Stats page vector count now reads an 8-byte header instead of loading the full 3GB vector file
+
+### 🐛 Other Fixes
+
+- Startup mode page footer version is now injected at compile time (no more missed bumps)
+- Fixed `[object Object]%` rendering in the dedup scan progress
+
+### 📦 Installers
+
+| Platform | File | Notes |
+|----------|------|-------|
+| Windows | `Memex-Setup-1.3.0.exe` | Inno Setup installer, x86_64 |
+
+### 📝 License
+
+Apache-2.0 · Copyright 2026 JohenDeng
+
+---
+
 # v1.2.1 — 智能体记忆体升级 / Agent Memory Power-Up
 
 > Agent 标签管理、记忆打标、预览弹窗 Tab 化、文件编码自动识别——AI 记忆体能力全面进化。
