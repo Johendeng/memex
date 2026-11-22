@@ -69,11 +69,12 @@ jobs:
       - name: macOS — merge universal dylibs
         if: runner.os == 'macOS'
         run: |
-          # Download x86_64 onnxruntime
-          echo "Downloading x64 onnxruntime..."
-          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-osx-x86_64-1.20.1.tgz" -o /tmp/ort-x64.tgz
+          # Download x64 onnxruntime (from official NuGet package —
+          # github.com/microsoft/onnxruntime repo went 404 in 2026-11)
+          echo "Downloading x64 onnxruntime (NuGet)..."
+          curl -fsSL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.1/microsoft.ml.onnxruntime.1.20.1.nupkg" -o /tmp/ort.nupkg
           mkdir -p /tmp/ort-x64
-          tar xzf /tmp/ort-x64.tgz -C /tmp/ort-x64 --strip-components=1
+          unzip -o -j /tmp/ort.nupkg "runtimes/osx-x64/native/libonnxruntime.dylib" -d /tmp/ort-x64
 
           # Download x64 pdfium (bblanchon/pdfium-binaries 不提供 macOS 包，跳过)
           echo "Skipping x64 pdfium — not available for macOS"
@@ -84,7 +85,7 @@ jobs:
           echo "Merging universal dylibs..."
           lipo -create \
             target/release/libonnxruntime.dylib \
-            /tmp/ort-x64/lib/libonnxruntime.dylib \
+            /tmp/ort-x64/libonnxruntime.dylib \
             -output /tmp/libonnxruntime_universal.dylib
           cp /tmp/libonnxruntime_universal.dylib target/release/libonnxruntime.dylib
           echo "✅ libonnxruntime.dylib (universal)"

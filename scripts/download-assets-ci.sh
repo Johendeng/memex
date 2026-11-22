@@ -27,33 +27,36 @@ echo "  OS=$OS  ARCH=$ARCH"
 echo ""
 
 # ─── 1. ONNX Runtime (ort 2.0.0-rc.9 → onnxruntime 1.20.1) ───
+# 2026-11 起 github.com/microsoft/onnxruntime 仓库整体 404（release 资产全没了），
+# 改用官方 NuGet 包：nupkg 即 zip，runtimes/<rid>/native/ 下就是各平台原生库。
 ORT_VER="1.20.1"
-echo "[1/4] Downloading ONNX Runtime $ORT_VER..."
+echo "[1/4] Downloading ONNX Runtime $ORT_VER (via NuGet)..."
 
 case "$OS-$ARCH" in
-  windows-x64)   ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-win-x64-${ORT_VER}.zip"; ORT_LIB="lib/onnxruntime.dll" ;;
-  macos-arm64)   ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-osx-arm64-${ORT_VER}.tgz"; ORT_LIB="lib/libonnxruntime.dylib" ;;
-  macos-x64)     ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-osx-x86_64-${ORT_VER}.tgz"; ORT_LIB="lib/libonnxruntime.dylib" ;;
-  linux-x64)     ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"; ORT_LIB="lib/libonnxruntime.so" ;;
-  linux-arm64)   ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-aarch64-${ORT_VER}.tgz"; ORT_LIB="lib/libonnxruntime.so" ;;
-  *) echo "  ⚠ Unsupported: $OS-$ARCH, skipping onnxruntime"; ORT_URL="" ;;
+  windows-x64)  ORT_RID="win-x64";    ORT_LIB="onnxruntime.dll" ;;
+  macos-arm64)  ORT_RID="osx-arm64";  ORT_LIB="libonnxruntime.dylib" ;;
+  macos-x64)    ORT_RID="osx-x64";    ORT_LIB="libonnxruntime.dylib" ;;
+  linux-x64)    ORT_RID="linux-x64";  ORT_LIB="libonnxruntime.so" ;;
+  linux-arm64)  ORT_RID="linux-arm64"; ORT_LIB="libonnxruntime.so" ;;
+  *) echo "  ⚠ Unsupported: $OS-$ARCH, skipping onnxruntime"; ORT_RID=""; ORT_LIB="" ;;
 esac
 
-if [ -n "$ORT_URL" ]; then
+if [ -n "$ORT_LIB" ]; then
+  NUPKG="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$ORT_VER/microsoft.ml.onnxruntime.$ORT_VER.nupkg"
+  curl -fsSL "$NUPKG" -o /tmp/ort.nupkg
   mkdir -p /tmp/ort-extract
-  if [ "$OS" = "windows" ]; then
-    curl -fsSL "$ORT_URL" -o /tmp/ort.zip
-    unzip -o /tmp/ort.zip -d /tmp/ort-extract
-  else
-    curl -fsSL "$ORT_URL" -o /tmp/ort.tgz
-    tar xzf /tmp/ort.tgz -C /tmp/ort-extract --strip-components=1
-  fi
-  # Find the lib file
-  ORT_LIB_PATH=$(find /tmp/ort-extract -name "$(basename $ORT_LIB)" | head -1)
-  if [ -n "$ORT_LIB_PATH" ]; then
+  unzip -o -j /tmp/ort.nupkg "runtimes/$ORT_RID/native/$ORT_LIB" -d /tmp/ort-extract
+  if [ -f "/tmp/ort-extract/$ORT_LIB" ]; then
     mkdir -p target/release
-    cp "$ORT_LIB_PATH" target/release/
-    echo "  ✅ $(basename $ORT_LIB) → target/release/"
+    cp "/tmp/ort-extract/$ORT_LIB" target/release/
+    # Windows: providers_shared.dll（若包内存在则一并复制）
+    if [ "$OS" = "windows" ]; then
+      if unzip -o -j /tmp/ort.nupkg "runtimes/$ORT_RID/native/onnxruntime_providers_shared.dll" -d /tmp/ort-extract 2>/dev/null; then
+        cp /tmp/ort-extract/onnxruntime_providers_shared.dll target/release/
+        echo "  ✅ onnxruntime_providers_shared.dll → target/release/"
+      fi
+    fi
+    echo "  ✅ $ORT_LIB → target/release/ (NuGet microsoft.ml.onnxruntime $ORT_VER)"
   else
     echo "  ❌ onnxruntime lib not found in archive"
   fi
