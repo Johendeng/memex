@@ -21,5 +21,5 @@ Rust 桌面全文检索工具（原 FreeDOC），Windows 优先（Inno Setup 安
 
 ## 发布状态快照（2026-11 时点）
 
-- v1.2.1 已双发布（Gitee Release 1312727 + GitHub Release 446110091）；当前开发版本 1.3.0（zero-config information-density funnel）。
+- v1.2.1 已双发布（Gitee Release 1312727 + GitHub Release 446110091）；当前开发版本 1.3.1（信息密度漏斗 + 触发时机/去重安全/向量收敛修复）。
 - 构建 feature：`cargo build --release --features "pdfium ocr"`；需 models/（bge-small-zh + ocr）和三个 DLL 在位，release.sh preflight 会查。

@@ -2,7 +2,7 @@
 
 > **文件不用整理，照样 3 秒找到任何一个。**
 
-[![version](https://img.shields.io/badge/version-1.2.1-blue)]() [![license](https://img.shields.io/badge/license-Apache--2.0-green)]() [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-orange)]() [![rust](https://img.shields.io/badge/Rust-2021-orange)]() [![vue](https://img.shields.io/badge/Vue-3-42b883)]()
+[![version](https://img.shields.io/badge/version-1.3.1-blue)]() [![license](https://img.shields.io/badge/license-Apache--2.0-green)]() [![platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-orange)]() [![rust](https://img.shields.io/badge/Rust-2021-orange)]() [![vue](https://img.shields.io/badge/Vue-3-42b883)]()
 
 🏠 **[官网首页](https://johendeng.github.io/memex-landing/)** | ⬇️ **[下载安装](#安装)** | 🚀 **[快速上手](#快速上手)** | 🌐 [English](./README.en.md)
 
