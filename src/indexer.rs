@@ -930,6 +930,20 @@ enum WatchAction {
     Delete,
 }
 
+/// 向量重算的密度闸门：只有"变化前后至少一侧属于向量层"的文件才值得重算。
+///
+/// 信息密度漏斗把文件分三层（density.rs）：<25 不进索引、25-64 只进 bigram、
+/// >=65 才进向量层（vector_ok=true）。旧逻辑对任何 bigram 合格文件（>=25）
+/// 都置 need_embed=true，导致改一个 HTML/JSON 就触发整库几百万 chunk 重嵌入，
+/// 而这些 chunk 的向量全是空标记——纯浪费且让嵌入永远追不上索引变动。
+///
+/// `new_score=None` 表示文件被删除。
+pub fn needs_reembed(old_score: Option<i32>, new_score: Option<i32>) -> bool {
+    let eligible = |s: Option<i32>| s.map(crate::density::vector_eligible).unwrap_or(false);
+    // 新增/升入向量层 → 需要算向量；降出向量层/删除 → 需要把旧向量清零。
+    eligible(old_score) || eligible(new_score)
+}
+
 fn process_watcher_events(
     meta: &Arc<Mutex<Meta>>,
     idx: &Arc<RwLock<BigramIndex>>,
@@ -996,11 +1010,16 @@ fn process_watcher_events(
 
         match action {
             WatchAction::Delete => {
-                // Step 1: find file_id (brief Meta lock)
-                let file_id = {
+                // Step 1: find file_id + old density score (brief Meta lock)
+                let (file_id, old_score) = {
                     let m = meta.lock().unwrap();
-                    m.files.iter().find(|f| f.rel_path == rel_path).map(|f| f.id)
+                    let f = m.files.iter().find(|f| f.rel_path == rel_path);
+                    (f.map(|f| f.id), f.map(|f| f.value_score))
                 };
+                // 删除一个向量层文件 → 旧向量需清零，触发重算。
+                if needs_reembed(old_score, None) {
+                    need_embed = true;
+                }
                 // Step 2: remove from index (brief idx write lock)
                 if let Some(id) = file_id {
                     let mut ix = idx.write().unwrap();
@@ -1070,6 +1089,21 @@ fn process_watcher_events(
                 let full_text = format!("{}\n{}", stem, text);
                 let chunks = chunk_text(&full_text);
 
+                // 密度闸门：仅当文件在向量层的身份发生变化时才需要重算向量。
+                // 低密度文件（<65）的更新只影响 bigram，向量层全是空标记，
+                // 不值得触发整库重嵌入。
+                {
+                    let m = meta.lock().unwrap();
+                    let old_score = m
+                        .files
+                        .iter()
+                        .find(|f| f.rel_path == rel_path)
+                        .map(|f| f.value_score);
+                    if needs_reembed(old_score, Some(value_score)) {
+                        need_embed = true;
+                    }
+                }
+
                 // Step 1: update Meta (brief Meta lock)
                 let file_id = {
                     let mut m = meta.lock().unwrap();
@@ -1117,7 +1151,6 @@ fn process_watcher_events(
                     }
                 }
                 meta_changed = true;
-                need_embed = true;
             }
         }
     }
@@ -1152,6 +1185,35 @@ fn process_watcher_events(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_reembed;
+
+    // VECTOR_PASS = 65, BIGRAM_PASS = 25。向量层文件才有资格触发重算。
+    #[test]
+    fn density_gate_only_vector_tier_triggers() {
+        // 低密度文件（仅 bigram 层）的新增/更新 → 不触发
+        assert!(!needs_reembed(None, Some(25)));
+        assert!(!needs_reembed(None, Some(64)));
+        assert!(!needs_reembed(Some(30), Some(60)));
+        // 向量层文件的新增/升入 → 触发
+        assert!(needs_reembed(None, Some(65)));
+        assert!(needs_reembed(None, Some(85)));
+        assert!(needs_reembed(Some(50), Some(70))); // 升入向量层
+    }
+
+    #[test]
+    fn density_gate_clears_vectors_on_exit_and_delete() {
+        // 从向量层降出 → 触发（需把旧向量清零）
+        assert!(needs_reembed(Some(80), Some(40)));
+        // 删除向量层文件 → 触发
+        assert!(needs_reembed(Some(75), None));
+        // 删除/改动低密度文件 → 不触发
+        assert!(!needs_reembed(Some(40), None));
+        assert!(!needs_reembed(Some(60), Some(55)));
+    }
 }
 
 /// Find which registered folder a path belongs to → (folder_id, rel_path).

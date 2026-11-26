@@ -398,6 +398,69 @@ fn write_fingerprint_file(p: &std::path::Path, chunks_meta: &[crate::store::Chun
     let _ = std::fs::write(p, buf);
 }
 
+/// 判断残留 tmp 的指纹能否收养：写入时的 chunk 数 N (=`count`) 只需 <= 当前
+/// chunk 数 M —— 位置稳定（add_file 只追加、remove_file 原地标记死、无 compact），
+/// 前缀 0..N 的向量在索引增长后仍有效。原先要求 N == M，watcher 每次变动 chunk
+/// 数就让几小时的进度归零。索引整体重建导致的位置偏移由抽样指纹拦住。
+fn tmp_fingerprint_matches(
+    count: u64,
+    spots: &[(usize, i64, u32)],
+    chunks_meta: &[crate::store::ChunkRec],
+) -> bool {
+    if count == 0 || count as usize > chunks_meta.len() {
+        return false;
+    }
+    spots.iter().all(|&(pos, file_id, char_len)| {
+        pos < count as usize
+            && (file_id == 0 || {
+                let cur = &chunks_meta[pos];
+                cur.file_id == 0 || (cur.file_id == file_id && cur.char_len == char_len)
+            })
+    })
+}
+
+/// Fast-path check (v1.3.1): are all vectors already in sync with the current
+/// index? If so the caller can skip creating vectors.bin.tmp and copying the
+/// entire file over itself — a pure no-op that used to run on every startup.
+///
+/// Conditions mirror the incremental-reuse checks in `embed_all_with_idx`:
+/// matching chunk count, matching sidecar fingerprint, no leftover tmp.
+/// Dead chunks (file_id==0) are NOT a blocker: a successful prior embed already
+/// wrote empty markers for them, and search filters dead chunks out anyway
+/// (vector.rs:292). Requiring zero dead chunks here made the fast path never
+/// fire on any database that had ever run dedup cleanup — i.e. the common case.
+fn vectors_fully_up_to_date(chunks_meta: &[crate::store::ChunkRec]) -> bool {
+    use std::io::Read;
+    let Ok(vec_path) = crate::vector::vector_path() else {
+        return false;
+    };
+    // A leftover tmp means a previous run was interrupted — let the adopt
+    // logic handle it rather than bypassing it here.
+    if vec_path.with_extension("bin.tmp").exists() {
+        return false;
+    }
+    let Ok(mut old) = std::fs::File::open(&vec_path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 8];
+    if old.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    let count = u64::from_le_bytes(hdr);
+    if count != chunks_meta.len() as u64 {
+        return false;
+    }
+    let Some((fp_count, spots)) = read_vector_fingerprint() else {
+        return false;
+    };
+    fp_count == count
+        && spots.iter().all(|&(pos, file_id, char_len)| {
+            pos < chunks_meta.len()
+                && chunks_meta[pos].file_id == file_id
+                && chunks_meta[pos].char_len == char_len
+        })
+}
+
 /// 对所有已索引 chunk 做嵌入，流式写入 vectors.bin。
 /// 调用前提：index.bin 中已有 chunk（先跑 `memex index`）。
 /// 使用传入的共享索引引用（避免重复加载 976MB index.bin）。
@@ -452,6 +515,15 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
     EMBED_TOTAL.store(total, Ordering::Relaxed);
     EMBED_DONE.store(0, Ordering::Relaxed);
 
+    // v1.3.1: nothing changed since the last successful embed — skip the tmp
+    // file, the full-file vector copy and the rename entirely. No ONNX load,
+    // no disk churn on a no-op startup trigger.
+    if vectors_fully_up_to_date(&chunks_meta) {
+        EMBED_DONE.store(total, Ordering::Relaxed);
+        eprintln!("incremental: all {chunks_count} chunk vectors up to date (skip rewrite)");
+        return Ok(());
+    }
+
     // ONNX intra-op 线程数在 BgeEmbedder::new 里配置（MEMEX_EMBED_THREADS，
     // 默认 2）— 此前的 OMP_NUM_THREADS 环境变量从未生效过：Windows 官方
     // onnxruntime.dll 不用 OpenMP 线程池，且显式 intra_threads 配置优先。
@@ -468,22 +540,20 @@ pub fn embed_all_with_idx(idx_arc: &std::sync::Arc<std::sync::RwLock<crate::stor
     let mut adopted_done: Option<usize> = None;
     let tmp_adoptable = tmp_path.exists()
         && match read_fingerprint_file(&tmp_fp_path(&tmp_path)) {
-            Some((count, spots)) => {
-                count == chunks_count as u64
-                    && spots.iter().all(|&(pos, file_id, char_len)| {
-                        pos < chunks_count
-                            && (file_id == 0 || {
-                                let cur = &chunks_meta[pos];
-                                cur.file_id == 0
-                                    || (cur.file_id == file_id && cur.char_len == char_len)
-                            })
-                    })
-            }
+            Some((count, spots)) => tmp_fingerprint_matches(count, &spots, &chunks_meta),
             None => false,
         };
     if tmp_adoptable {
         match adopt_tmp(&tmp_path) {
-            Some((f, done)) => {
+            Some((mut f, done)) => {
+                // 索引增长后 tmp 头仍是写入时的旧 count，改写成当前 count，
+                // 保证最终 vectors.bin 的头与记录数一致（否则下次读到旧 count）。
+                {
+                    use std::io::{Seek, SeekFrom, Write};
+                    let _ = f.seek(SeekFrom::Start(0));
+                    let _ = f.write_all(&(chunks_count as u64).to_le_bytes());
+                    let _ = f.seek(SeekFrom::End(0));
+                }
                 eprintln!(
                     "resuming embedding: adopted leftover tmp ({done}/{} chunks done)",
                     chunks_count
@@ -804,4 +874,48 @@ pub fn embed_all() -> Result<()> {
     use std::sync::{Arc, RwLock};
     let idx = Arc::new(RwLock::new(crate::store::BigramIndex::load()?));
     embed_all_with_idx(&idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tmp_fingerprint_matches;
+    use crate::store::ChunkRec;
+
+    fn chunk(file_id: i64, char_len: u32) -> ChunkRec {
+        ChunkRec { file_id, seq: 0, char_len, vector_ok: true }
+    }
+
+    #[test]
+    fn adopt_tmp_when_index_grew_after_partial_run() {
+        // tmp 写到 100 个 chunk 时中断，索引随后追加到 150：前缀仍有效 → 收养。
+        let meta: Vec<ChunkRec> = (0..150).map(|i| chunk(i + 1, 10)).collect();
+        let spots = vec![(0usize, 1i64, 10u32), (50, 51, 10), (99, 100, 10)];
+        assert!(tmp_fingerprint_matches(100, &spots, &meta));
+    }
+
+    #[test]
+    fn reject_tmp_when_index_rebuilt_positions_shifted() {
+        let meta: Vec<ChunkRec> = (0..150).map(|i| chunk(i + 1000, 10)).collect();
+        // 同样的 count，但抽样位置的 file_id 全变了 → 索引被重建 → 拒绝。
+        let spots = vec![(0usize, 1i64, 10u32), (50, 51, 10)];
+        assert!(!tmp_fingerprint_matches(100, &spots, &meta));
+    }
+
+    #[test]
+    fn reject_tmp_count_exceeding_current_index() {
+        let meta: Vec<ChunkRec> = (0..80).map(|i| chunk(i + 1, 10)).collect();
+        // 索引缩小（如全量重建后文件减少）：tmp 的 count 比当前还大 → 拒绝。
+        let spots = vec![(0usize, 1i64, 10u32)];
+        assert!(!tmp_fingerprint_matches(100, &spots, &meta));
+    }
+
+    #[test]
+    fn tolerate_newly_dead_chunks_in_prefix() {
+        // watcher 删除文件把前缀某 chunk 标记死（file_id=0）：收养仍安全。
+        let mut meta: Vec<ChunkRec> = (0..150).map(|i| chunk(i + 1, 10)).collect();
+        meta[50].file_id = 0;
+        meta[50].char_len = 0;
+        let spots = vec![(0usize, 1i64, 10u32), (50, 51, 10)];
+        assert!(tmp_fingerprint_matches(100, &spots, &meta));
+    }
 }

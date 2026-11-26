@@ -26,7 +26,6 @@ await page.addInitScript(() => {
 
 // ---- Mock the /api bridge ----
 const calls = []
-let scanCallCount = 0
 await page.route('**/api', async (route) => {
   const body = route.request().postDataJSON()
   calls.push(body)
@@ -35,24 +34,21 @@ await page.route('**/api', async (route) => {
     case 'cmd_info': resp = { files: 3, chunks: 30, bigrams: 300, folders: 1, total_bytes: 12345, ext_dist: {} }; break
     case 'cmd_tags_dims': resp = { dims: [] }; break
     case 'cmd_confidence_list': resp = { records: [], stats: {} }; break
+    // onMounted now reads state only — no cached result, no scan started.
+    case 'cmd_dedup_status':
+      resp = { scanning: false, has_result: false }; break
     case 'cmd_dedup_scan':
-      // First call (onMounted state recovery) → idle, no dups;
-      // second call (user clicked 扫描重复) → one dup group.
-      scanCallCount++
-      if (scanCallCount === 1) {
-        resp = { scanning: false, from_cache: true, hashed: 0, hash_total: 0, groups: [], total_groups: 0, total_dup_files: 0, total_savings_bytes: 0 }
-      } else {
-        resp = {
-          scanning: false, from_cache: true, hashed: 0, hash_total: 0,
-          total_groups: 1, total_dup_files: 1, total_savings_bytes: 1024,
-          groups: [{
-            hash: 'deadbeef', file_name: 'report.pdf', savings_bytes: 1024,
-            copies: [
-              { file_id: 1, path: 'C:/keep/report.pdf', depth: 2 },
-              { file_id: 2, path: 'C:/keep/a/report.pdf', depth: 3 },
-            ],
-          }],
-        }
+      // User clicked 扫描重复 → one dup group.
+      resp = {
+        scanning: false, from_cache: true, hashed: 0, hash_total: 0,
+        total_groups: 1, total_dup_files: 1, total_savings_bytes: 1024,
+        groups: [{
+          hash: 'deadbeef', file_name: 'report.pdf', savings_bytes: 1024,
+          copies: [
+            { file_id: 1, path: 'C:/keep/report.pdf', depth: 2 },
+            { file_id: 2, path: 'C:/keep/a/report.pdf', depth: 3 },
+          ],
+        }],
       }
       break
     case 'cmd_dedup_clean':

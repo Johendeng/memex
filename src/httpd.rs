@@ -53,6 +53,9 @@ pub fn serve(port: u16, open: bool) -> Result<()> {
     }
 
     let meta = Arc::new(Mutex::new(Meta::load()?));
+    // Restore the persisted dedup scan cache so an unchanged index does not
+    // trigger a fresh full SHA-256 scan on every startup.
+    crate::dedup::load_scan_cache(&meta.lock().unwrap());
     let idx = Arc::new(RwLock::new(BigramIndex::load()?));
 
     // Start file watcher for auto-incremental indexing (Q3)
@@ -789,6 +792,33 @@ fn dispatch(
             })
         }
         // ---- duplicate file scan + cleanup ----
+        // Read-only status: report the cached / in-progress state WITHOUT
+        // starting a scan. Used by the Stats panel on mount to recover the
+        // last result after a restart instead of re-hashing every file.
+        "cmd_dedup_status" => {
+            let m = meta.lock().unwrap();
+            let st = crate::dedup::scan_status(&m);
+            let (groups, total_groups, total_dup_files, total_savings_bytes) = match &st.result {
+                Some(r) => (
+                    serde_json::to_value(&r.groups)?,
+                    r.total_groups,
+                    r.total_dup_files,
+                    r.total_savings_bytes,
+                ),
+                None => (serde_json::json!([]), 0, 0, 0),
+            };
+            serde_json::json!({
+                "scanning": st.scanning,
+                "has_result": st.result.is_some(),
+                "from_cache": st.from_cache,
+                "stale": st.stale,
+                "index_updating": crate::dedup::index_updating(),
+                "hashed": st.hashed, "hash_total": st.hash_total,
+                "groups": groups, "total_groups": total_groups,
+                "total_dup_files": total_dup_files,
+                "total_savings_bytes": total_savings_bytes,
+            })
+        }
         // cmd_dedup_scan is start-and-poll: it spawns at most ONE background
         // scan thread (repeated calls while running just return live progress
         // — no concurrent SHA-256 passes), serves the cached result when the

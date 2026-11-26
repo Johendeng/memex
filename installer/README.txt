@@ -1,4 +1,4 @@
-Memex v1.3.0 — 本地知识库
+Memex v1.3.1 — 本地知识库
 ================================
 
 【安装目录】
@@ -12,6 +12,7 @@ Memex v1.3.0 — 本地知识库
     │   ├── postings.bin   倒排表
     │   ├── postings.idx   倒排表索引
     │   ├── vectors.bin    向量数据
+    │   ├── dedup_scan_cache.json  去重扫描结果缓存（跨启动复用）
     │   └── memex.lock   单实例锁
     └── unins000.exe       卸载程序
 

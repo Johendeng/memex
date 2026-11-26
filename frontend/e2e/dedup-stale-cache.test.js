@@ -35,6 +35,21 @@ await page.route('**/api', async (route) => {
     case 'cmd_info': resp = { files: 3, chunks: 30, bigrams: 300, folders: 1, total_bytes: 12345, ext_dist: {} }; break
     case 'cmd_tags_dims': resp = { dims: [] }; break
     case 'cmd_confidence_list': resp = { records: [], stats: {} }; break
+    // onMounted reads the persisted cache (read-only) instead of re-scanning.
+    case 'cmd_dedup_status':
+      resp = {
+        scanning: false, has_result: true, from_cache: true, stale: false, index_updating: false,
+        hashed: 0, hash_total: 0,
+        groups: [{
+          hash: 'deadbeef', file_name: 'report.pdf', savings_bytes: 1024,
+          copies: [
+            { file_id: 1, path: 'C:/keep/report.pdf', depth: 2, size: 1024 },
+            { file_id: 2, path: 'C:/keep/a/report.pdf', depth: 3, size: 1024 },
+          ],
+        }],
+        total_groups: 1, total_dup_files: 1, total_savings_bytes: 1024,
+      }
+      break
     case 'cmd_dedup_scan': {
       scanCallCount++
       const group = {

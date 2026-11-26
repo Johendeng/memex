@@ -168,7 +168,7 @@ import HelpTour from '../components/HelpTour.vue'
 
 const tourSteps = [
   { selector: '#stats-overview', title: '索引概况', text: '展示知识库核心指标：文件数、chunk 数、bigram 数、文件夹数、总大小、向量数。一眼掌握索引规模。' },
-  { selector: '#stats-dedup', title: '重复文件清理', text: '扫描内容完全相同的重复文件（SHA-256）。展开查看副本路径，勾选后确认清理，自动保留路径最浅的一份，删除其余副本并标记为高频文件。' },
+  { selector: '#stats-dedup', title: '重复文件清理', text: '仅扫描独立的文档文件（PDF/Word/Excel/PPT/文本/Markdown 等，SHA-256 内容比对），不会触碰程序、配置、代码或图片等软件运行依赖文件。展开查看副本路径，勾选后确认清理，自动保留路径最浅的一份，删除其余副本并标记为高频文件。' },
   { selector: '#stats-confidence', title: '可信度记录', text: 'Agent 解析文件后通过 MCP 上报可信度分数。此处展示已验证/低于阈值/待复核的统计，以及每条记录的进度条、状态和文件信息。点击文件名可直接打开。' },
 ]
 
@@ -354,6 +354,17 @@ async function scanDups() {
   }
 }
 
+// Recover cached / in-progress state on mount WITHOUT starting a new scan.
+// The backend persists the scan cache across restarts; if there is no result
+// and nothing is running, keep the idle "点击扫描检测重复文件" hint.
+async function loadDupStatus() {
+  try {
+    const r = await api.dedup.status()
+    if (!r.has_result && !r.scanning) return
+    if (!applyDupResponse(r)) startDupPolling()
+  } catch (_) {}
+}
+
 async function cleanDups() {
   const hashes = selectedGroups.value.map(g => g.hash)
   const ok = await confirmDialog(
@@ -432,12 +443,9 @@ function barPct(dim, t) {
 
 onMounted(async () => {
   try { info.value = await api.info() } catch (_) {}
-  // Recover scan state after a page refresh: if a scan is already running
-  // server-side (or a fresh cache hit), pick it up instead of showing idle.
-  try {
-    const r = await api.dedup.scan()
-    if (!applyDupResponse(r)) startDupPolling()
-  } catch (_) {}
+  // Read-only recovery: show a cached/ongoing scan if one exists, but never
+  // kick off a fresh hash pass just because the panel was opened.
+  await loadDupStatus()
   await loadTagStats()
   await loadConfidence()
 })

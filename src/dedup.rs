@@ -21,7 +21,7 @@ use crate::store::{ConfidenceRec, FileRec, FolderRec};
 
 // ---- response types ----
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DupFile {
     pub file_id: i64,
     pub path: String,
@@ -29,7 +29,7 @@ pub struct DupFile {
     pub size: u64,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DupGroup {
     pub hash: String,
     pub file_name: String,
@@ -38,7 +38,7 @@ pub struct DupGroup {
     pub savings_bytes: u64,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScanResult {
     pub groups: Vec<DupGroup>,
     pub total_groups: usize,
@@ -52,6 +52,46 @@ pub struct CleanResult {
     pub freed_bytes: u64,
     pub tagged_files: usize,
     pub errors: Vec<String>,
+}
+
+// ---- cleanup safety: only standalone document files may be deduplicated ----
+//
+// 重复清理会直接 `remove_file`，而索引里包含 dll/exe/json/html/图片等可能是
+// 软件运行依赖的文件（node_modules、site-packages、程序目录里的资源）。把
+// 所有被索引文件都当清理候选，曾误删软件关联文件。这里用白名单严格收窄：
+// 只有"内容即文档、不参与程序运行"的格式才允许进入扫描与清理候选。
+
+/// 允许清理的文档扩展名。刻意比索引过滤器更保守：
+/// - 不含 json/html/htm/csv（可能是程序配置或数据）
+/// - 不含任何图片/音视频（可能是程序资源）
+/// - 不含 exe/dll/so/lib/py/js/rs/... （代码与运行依赖）
+const DEDUP_SAFE_EXTS: &[&str] = &[
+    // 办公文档
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+    "odt", "ods", "odp", "rtf", "wps",
+    // 纯文本知识文档
+    "txt", "md", "markdown", "rst", "org", "epub", "mobi",
+];
+
+/// 路径中出现这些片段时一律跳过 —— 即使后缀是文档，也可能属于软件安装/
+/// 依赖目录（这些目录里的 README/LICENSE/示例文档被删同样会破坏软件）。
+const DEDUP_UNSAFE_PATH_PARTS: &[&str] = &[
+    "node_modules", "site-packages", "dist-packages",
+    "program files", "program files (x86)", "windows", "system32",
+    "miniconda", "anaconda", "conda", "venv", ".venv", "virtualenv",
+    "vendor", ".git", "target", "build", "dist",
+];
+
+/// 该文件是否允许进入重复扫描/清理候选。
+pub fn is_dedup_safe(path: &str, ext: &str) -> bool {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    if !DEDUP_SAFE_EXTS.contains(&ext.as_str()) {
+        return false;
+    }
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    !DEDUP_UNSAFE_PATH_PARTS
+        .iter()
+        .any(|part| norm.split('/').any(|seg| seg == *part))
 }
 
 // ---- helpers ----
@@ -86,6 +126,7 @@ fn full_path(meta: &Meta, file_id: i64) -> Option<String> {
 // ---- scan ----
 
 /// Build (file_id, size, full_path) snapshot from Meta — call under lock, then drop lock.
+/// 只纳入白名单文档，且排除软件依赖目录 —— 这是所有扫描/清理路径的统一入口。
 pub fn snapshot(meta: &Meta) -> Vec<(i64, u64, String)> {
     meta.files
         .iter()
@@ -93,7 +134,11 @@ pub fn snapshot(meta: &Meta) -> Vec<(i64, u64, String)> {
             if f.size == 0 {
                 return None;
             }
-            full_path(meta, f.id).map(|p| (f.id, f.size, p))
+            let p = full_path(meta, f.id)?;
+            if !is_dedup_safe(&p, &f.ext) {
+                return None;
+            }
+            Some((f.id, f.size, p))
         })
         .collect()
 }
@@ -225,6 +270,63 @@ pub struct ScanCache {
 
 static SCAN_CACHE: Mutex<Option<ScanCache>> = Mutex::new(None);
 
+/// On-disk form of the scan cache. The in-memory cache is process-local, so a
+/// restart would otherwise wipe it and force a full SHA-256 pass on the next
+/// `cmd_dedup_scan`. Persist it keyed by the same fingerprint so an unchanged
+/// index can serve the cached result in milliseconds across restarts.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ScanCacheFile {
+    /// 缓存格式版本。旧版本（v1）缓存可能含非文档文件组（当时还没有安全
+    /// 白名单）——升级后必须丢弃，否则会展示并允许清理危险候选。
+    /// `#[serde(default)]` 让缺字段的旧缓存反序列化为 0 ≠ 当前版本 → 被拒。
+    #[serde(default)]
+    version: u32,
+    fingerprint: ScanFp,
+    result: ScanResult,
+}
+
+const SCAN_CACHE_VERSION: u32 = 2;
+
+fn cache_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("dedup_scan_cache.json")
+}
+
+/// Load the persisted cache at startup. Only install it if its fingerprint
+/// still matches the current Meta — a stale cache from a different index is
+/// dropped (and removed from disk so it can't be loaded again next time).
+/// Any failure is non-fatal: the worst case is one fresh scan.
+pub fn load_scan_cache(meta: &Meta) {
+    let loaded: Option<ScanCacheFile> = std::fs::read(cache_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(c) = loaded {
+        if c.version == SCAN_CACHE_VERSION && c.fingerprint == meta_fingerprint(meta) {
+            if let Ok(mut guard) = SCAN_CACHE.lock() {
+                *guard = Some(ScanCache { fingerprint: c.fingerprint, result: c.result });
+                return;
+            }
+        }
+    }
+    let _ = std::fs::remove_file(cache_path());
+}
+
+/// Persist the cache under the lock so concurrent writers can't interleave.
+/// Write to a temp file then rename (atomic on Windows) to avoid a half-written
+/// JSON file if the process is killed mid-write.
+fn persist_cache(fp: ScanFp, result: &ScanResult) {
+    if let Ok(bytes) = serde_json::to_vec(&ScanCacheFile {
+        version: SCAN_CACHE_VERSION,
+        fingerprint: fp,
+        result: result.clone(),
+    }) {
+        let path = cache_path();
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
 /// Fingerprint of the parts of Meta that affect a dedup scan:
 /// (file_count, multiset hash of every (file_id, size) pair).
 /// Deliberately insensitive to everything else — embedding, tag edits and
@@ -320,7 +422,9 @@ pub fn store_scan_cache(meta: &Meta, result: ScanResult) {
 /// result to a meta it never saw.
 pub fn store_scan_cache_fp(fp: ScanFp, result: ScanResult) {
     if let Ok(mut guard) = SCAN_CACHE.lock() {
-        *guard = Some(ScanCache { fingerprint: fp, result });
+        *guard = Some(ScanCache { fingerprint: fp, result: result.clone() });
+        // Survive process restarts — otherwise every launch pays a full scan.
+        persist_cache(fp, &result);
     }
 }
 
@@ -412,7 +516,12 @@ pub fn clean_from_scan(
         let dup_count = copies.len() as u32;
 
         // Delete redundant copies from disk (copies[1..])
+        // 二次校验：即使清理结果来自旧缓存或被篡改，也绝不删非白名单文档。
         for dup in &copies[1..] {
+            if !is_dedup_safe(&dup.path, &dup.path.rsplit('.').next().unwrap_or("")) {
+                errors.push(format!("跳过非文档文件（安全策略）: {}", dup.path));
+                continue;
+            }
             match std::fs::remove_file(&dup.path) {
                 Ok(_) => {
                     freed_bytes += dup.size;
@@ -500,6 +609,54 @@ mod tests {
             confidence: vec![],
             dup_counts: std::collections::HashMap::new(),
         }
+    }
+
+    #[test]
+    fn old_cache_version_is_rejected() {
+        use super::{ScanCacheFile, SCAN_CACHE_VERSION};
+        // 旧缓存（无 version 字段）反序列化为 0，必须 ≠ 当前版本。
+        let old_json = r#"{"fingerprint":[0,0],"result":{"groups":[],"total_groups":0,"total_dup_files":0,"total_savings_bytes":0}}"#;
+        let old: ScanCacheFile = serde_json::from_str(old_json).unwrap();
+        assert_eq!(old.version, 0);
+        assert_ne!(old.version, SCAN_CACHE_VERSION);
+    }
+
+    #[test]
+    fn dedup_safety_whitelist() {
+        use super::is_dedup_safe;
+        // 独立文档：允许
+        for (p, e) in [
+            ("D:/docs/报告.pdf", "pdf"),
+            ("D:/docs/合同.docx", "docx"),
+            ("D:/x/表.xlsx", "xlsx"),
+            ("D:/x/笔记.md", "md"),
+            ("D:/x/readme.txt", "txt"),
+        ] {
+            assert!(is_dedup_safe(p, e), "should allow {p} ({e})");
+        }
+        // 程序/配置/代码/图片：拒绝（即使被索引）
+        for (p, e) in [
+            ("C:/app/lib.dll", "dll"),
+            ("C:/app/tool.exe", "exe"),
+            ("C:/app/config.json", "json"),
+            ("C:/app/page.html", "html"),
+            ("C:/app/main.py", "py"),
+            ("C:/app/logo.png", "png"),
+        ] {
+            assert!(!is_dedup_safe(p, e), "should reject {p} ({e})");
+        }
+    }
+
+    #[test]
+    fn dedup_safety_skips_software_dirs_even_for_documents() {
+        use super::is_dedup_safe;
+        // 后缀是文档，但位于软件依赖/安装目录 → 拒绝
+        assert!(!is_dedup_safe("C:/proj/node_modules/pkg/README.md", "md"));
+        assert!(!is_dedup_safe("C:/venv/site-packages/foo/dist-info/METADATA.txt", "txt"));
+        assert!(!is_dedup_safe("C:/Program Files/App/help/manual.pdf", "pdf"));
+        assert!(!is_dedup_safe("C:/Windows/System32/license.rtf", "rtf"));
+        // 普通目录下的同名文档仍允许
+        assert!(is_dedup_safe("D:/我的文档/README.md", "md"));
     }
 
     #[test]

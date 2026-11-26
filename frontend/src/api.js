@@ -79,6 +79,7 @@ export const api = {
     list: () => call('cmd_confidence')
   },
   dedup: {
+    status: () => call('cmd_dedup_status'),
     scan: () => call('cmd_dedup_scan'),
     clean: (hashes) => call('cmd_dedup_clean', { hashes }),
   },
