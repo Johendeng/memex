@@ -73,13 +73,37 @@ const DEDUP_SAFE_EXTS: &[&str] = &[
     "txt", "md", "markdown", "rst", "org", "epub", "mobi",
 ];
 
-/// 路径中出现这些片段时一律跳过 —— 即使后缀是文档，也可能属于软件安装/
-/// 依赖目录（这些目录里的 README/LICENSE/示例文档被删同样会破坏软件）。
+/// 路径分段以这些片段**开头**时一律跳过 —— 即使后缀是文档，也可能属于软件
+/// 安装/依赖目录（这些目录里的 README/LICENSE/示例文档被删同样会破坏软件）。
+/// 前缀匹配（不是整段相等）：1.3.1 曾用整段相等，结果 `miniconda` 挡不住
+/// 实际目录名 `miniconda3`，生产缓存里混进了 143 个副本的 conda 文档。
 const DEDUP_UNSAFE_PATH_PARTS: &[&str] = &[
     "node_modules", "site-packages", "dist-packages",
-    "program files", "program files (x86)", "windows", "system32",
-    "miniconda", "anaconda", "conda", "venv", ".venv", "virtualenv",
+    "program files", "windows", "system32",
+    "miniconda", "anaconda", "conda", "envs",
+    "venv", ".venv", "virtualenv", "env",
     "vendor", ".git", "target", "build", "dist",
+];
+
+/// 软件目录标记：出现这些子目录说明这是一个安装/运行时目录树
+/// （miniconda3 根 = python.exe + Scripts/Lib/；JDK 根 = bin/lib/conf/include）。
+const SOFTWARE_MARKER_DIRS: &[&str] = &[
+    "bin", "lib", "lib64", "include", "share", "scripts",
+    "site-packages", "dist-packages", "plugins", "conda-meta", "jmods",
+];
+
+/// 软件二进制扩展名：安装/运行时目录里与文档混放的程序本体。
+const SOFTWARE_BINARY_EXTS: &[&str] = &[
+    "exe", "dll", "so", "pyd", "dylib", "sys", "jar", "msi",
+];
+
+/// 程序资源文件扩展名：模型权重、数据文件等。一个目录里出现 ≥2 个，
+/// 说明它是程序资源目录（如 models/ocr = det.rten + rec.rten + dict.txt），
+/// 其中的"文档"（OCR 字典是 .txt）是程序数据，不是独立文档。生产实例
+/// 曾差点因此删掉自己的 OCR 字典（开发仓库副本 vs 安装目录副本成组）。
+const PROGRAM_RESOURCE_EXTS: &[&str] = &[
+    "rten", "onnx", "pt", "pth", "param", "dat", "model", "tflite",
+    "engine", "weights", "bin", "dll", "exe", "so", "pyd", "jar",
 ];
 
 /// 该文件是否允许进入重复扫描/清理候选。
@@ -89,9 +113,168 @@ pub fn is_dedup_safe(path: &str, ext: &str) -> bool {
         return false;
     }
     let norm = path.replace('\\', "/").to_ascii_lowercase();
-    !DEDUP_UNSAFE_PATH_PARTS
+    if DEDUP_UNSAFE_PATH_PARTS
         .iter()
-        .any(|part| norm.split('/').any(|seg| seg == *part))
+        .any(|part| norm.split('/').any(|seg| seg.starts_with(part)))
+    {
+        return false;
+    }
+    !in_software_tree(&norm)
+}
+
+// ---- software directory detection (plan B) ----
+//
+// 黑名单是打地鼠：1.3.1 靠名单，生产上仍扫出 DevEco/cmake/WXWork/jbr 的
+// 自带文档（约 250 个副本）。这里改判据：一个目录**看起来像软件目录**，
+// 其下所有文件就不是独立文档，无论后缀。
+//
+// 误伤的不对称性：误判"排除"只损失一次去重机会；误判"放行"可能删掉
+// 程序依赖。所以整组规则宁可偏保守。
+
+/// 路径分段是否是"版本号段"：ASCII、且满足以下之一
+/// - `名字-1.2` 形态：连字符后至少两个带点的数字（`cmake-3.17.0-rc3`、
+///   `python-3.13.13-h39c999c_100` ✓；`报告-v2`、`v2-final` ✗ —— 只有一个
+///   数字、无点）
+/// - 整段纯点分数字（`3.10`、`5.0.13.8035` ✓；`2024`、`2` ✗ —— 单段不算）
+/// 含任何非 ASCII（中文目录名）直接不匹配。
+fn is_version_segment(seg: &str) -> bool {
+    if seg.is_ascii() {
+        // 整段纯点分数字：至少 2 段，每段至少 1 位数字
+        let dotted: Vec<&str> = seg.split('.').collect();
+        if dotted.len() >= 2 && dotted.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            return true;
+        }
+        // `名字-数字.数字` 起头：第一个 `-` 后的段以 `N.N` 开头
+        if let Some((_, rest)) = seg.split_once('-') {
+            let after: Vec<&str> = rest.split('.').collect();
+            if after.len() >= 2
+                && after[0].chars().all(|c| c.is_ascii_digit()) && !after[0].is_empty()
+                && after[1].chars().all(|c| c.is_ascii_digit()) && !after[1].is_empty()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 探测结果缓存（目录 → 是否软件目录）。每次扫描开始清空；探测一个
+/// 目录只 readdir 一次，祖先链上同一目录被多个文件共享时不重复 IO。
+fn software_dir_cache() -> &'static Mutex<std::collections::HashMap<String, bool>> {
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, bool>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 目录是否是"软件目录"。一次 readdir，数二进制文件与标记子目录：
+/// - ≥2 个二进制，或
+/// - ≥1 二进制 且 ≥1 标记子目录，或
+/// - ≥2 标记子目录
+/// 单个 exe 不算：用户随手存的安装包不会连累整个 Downloads 目录的文档；
+/// 真实软件树（miniconda3 根 = python.exe + pythonw.dll + Scripts/）轻松
+/// 满足阈值。JDK 根（bin/lib/conf/include，无直接 exe）由标记子目录命中。
+fn is_software_dir(dir: &str) -> bool {
+    if let Ok(cache) = software_dir_cache().lock() {
+        if let Some(&v) = cache.get(dir) {
+            return v;
+        }
+    }
+    let mut binaries = 0usize;
+    let mut markers = 0usize;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if e.path().is_dir() {
+                if SOFTWARE_MARKER_DIRS.contains(&name.as_str()) {
+                    markers += 1;
+                }
+            } else if let Some(ext) = name.rsplit('.').next() {
+                if name.contains('.') && SOFTWARE_BINARY_EXTS.contains(&ext) {
+                    binaries += 1;
+                }
+            }
+        }
+    }
+    let is_sw = binaries >= 2 || (binaries >= 1 && markers >= 1) || markers >= 2;
+    if let Ok(mut cache) = software_dir_cache().lock() {
+        cache.insert(dir.to_string(), is_sw);
+    }
+    is_sw
+}
+
+/// `norm_path`（正斜杠、小写、含文件名）是否位于软件目录树内。
+/// - 祖先链（不含文件自身目录、不含盘符根）上有任一软件目录 → 排除。
+///   `miniconda3/python.exe` 是 `Lib/email/x.rst` 的祖先，命中；
+///   Downloads 里的 `install.exe` 和 `报告.pdf` 同级，不命中。
+///   盘符根（`C:/`）跳过：根目录几乎必然躺着几个 exe/系统文件
+///   （hiberfil 等），从根探测会把整个盘都判成软件树。
+/// - 文件自身目录是版本号目录（`tool-1.2.3/使用说明.pdf`，便携软件
+///   文档与 exe 同级）且该目录本身是软件目录 → 排除。
+///   版本号永不单独触发 —— 这是唯一的误伤面，已被"且是软件目录"锁死。
+fn in_software_tree(norm_path: &str) -> bool {
+    let segments: Vec<&str> = norm_path.split('/').collect();
+    if segments.len() < 3 {
+        return false;
+    }
+    // 祖先链：第二层（跳过盘符根）逐级到文件的父目录
+    let mut ancestor = String::new();
+    ancestor.push_str(segments[0]);
+    for seg in &segments[1..segments.len() - 1] {
+        ancestor.push('/');
+        ancestor.push_str(seg);
+        if is_software_dir(&ancestor) {
+            return true;
+        }
+    }
+    // 自身目录兜底一：版本号目录 + 软件目录，二者同时满足
+    if let Some(&dir_seg) = segments.get(segments.len() - 2) {
+        if is_version_segment(dir_seg) {
+            if is_software_dir(&ancestor) {
+                return true;
+            }
+        }
+    }
+    // 自身目录兜底二：程序资源目录（≥2 个模型/数据/二进制与文档同目录）。
+    // 祖先探测看不见这种目录（models/ocr 上层没有任何标记），只有看
+    // 文件自己的左邻右舍才能识别。
+    if is_program_resource_dir(&ancestor) {
+        return true;
+    }
+    false
+}
+
+/// 文件所在目录是否是程序资源目录：≥2 个资源文件（模型/数据/二进制）
+/// 与文档同目录。models/ocr（det.rten + rec.rten + dict.txt）命中；
+/// 普通文档目录（几个 .pdf + 一个 .docx）不会。目录探测结果同样缓存。
+fn is_program_resource_dir(dir: &str) -> bool {
+    if let Ok(cache) = software_dir_cache().lock() {
+        if let Some(&v) = cache.get(dir) {
+            return v;
+        }
+    }
+    let mut resources = 0usize;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if let Some((_, ext)) = name.rsplit_once('.') {
+                if PROGRAM_RESOURCE_EXTS.contains(&ext) {
+                    resources += 1;
+                }
+            }
+        }
+    }
+    let is_res = resources >= 2;
+    if let Ok(mut cache) = software_dir_cache().lock() {
+        cache.insert(dir.to_string(), is_res);
+    }
+    is_res
+}
+
+/// 每次扫描开始前清空探测缓存（目录内容可能已变化）。
+pub fn clear_software_dir_cache() {
+    if let Ok(mut cache) = software_dir_cache().lock() {
+        cache.clear();
+    }
 }
 
 // ---- helpers ----
@@ -128,6 +311,8 @@ fn full_path(meta: &Meta, file_id: i64) -> Option<String> {
 /// Build (file_id, size, full_path) snapshot from Meta — call under lock, then drop lock.
 /// 只纳入白名单文档，且排除软件依赖目录 —— 这是所有扫描/清理路径的统一入口。
 pub fn snapshot(meta: &Meta) -> Vec<(i64, u64, String)> {
+    // 目录内容可能已变化（软件安装/卸载），每次快照清空探测缓存
+    clear_software_dir_cache();
     meta.files
         .iter()
         .filter_map(|f| {
@@ -276,8 +461,9 @@ static SCAN_CACHE: Mutex<Option<ScanCache>> = Mutex::new(None);
 /// index can serve the cached result in milliseconds across restarts.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct ScanCacheFile {
-    /// 缓存格式版本。旧版本（v1）缓存可能含非文档文件组（当时还没有安全
-    /// 白名单）——升级后必须丢弃，否则会展示并允许清理危险候选。
+    /// 缓存格式版本。旧版本缓存可能含非安全候选（v1 无白名单；v2 的
+    /// 整段匹配黑名单漏掉 miniconda3/DevEco/cmake 等软件目录）——升级后
+    /// 必须丢弃，否则会展示并允许清理危险候选。
     /// `#[serde(default)]` 让缺字段的旧缓存反序列化为 0 ≠ 当前版本 → 被拒。
     #[serde(default)]
     version: u32,
@@ -285,7 +471,7 @@ struct ScanCacheFile {
     result: ScanResult,
 }
 
-const SCAN_CACHE_VERSION: u32 = 2;
+const SCAN_CACHE_VERSION: u32 = 3;
 
 fn cache_path() -> std::path::PathBuf {
     crate::config::data_dir().join("dedup_scan_cache.json")
@@ -657,6 +843,35 @@ mod tests {
         assert!(!is_dedup_safe("C:/Windows/System32/license.rtf", "rtf"));
         // 普通目录下的同名文档仍允许
         assert!(is_dedup_safe("D:/我的文档/README.md", "md"));
+    }
+
+    #[test]
+    fn version_segment_patterns() {
+        use super::is_version_segment;
+        // 点分数字目录：≥2 段
+        assert!(is_version_segment("3.10"));
+        assert!(is_version_segment("5.0.13.8035"));
+        assert!(is_version_segment("1.8"));
+        assert!(!is_version_segment("2024")); // 单段数字不算
+        assert!(!is_version_segment("2"));
+        // 名字-数字.数字
+        assert!(is_version_segment("cmake-3.17.0-rc3-win64-x64"));
+        assert!(is_version_segment("python-3.13.13-h39c999c_100_cp313"));
+        assert!(!is_version_segment("报告-v2")); // 单数字无点 + 中文
+        assert!(!is_version_segment("v2-final"));
+        assert!(!is_version_segment("final"));
+        // 目录名含中文 → ASCII 检查直接拒绝，永不误伤
+        assert!(!is_version_segment("sdk"));
+    }
+
+    #[test]
+    fn prefix_blacklist_matches_versioned_dirnames() {
+        // 1.3.1 的整段相等挡不住 `miniconda3`（生产缓存混入 143 个 conda
+        // 副本的根因）——前缀匹配必须命中。
+        assert!(!is_dedup_safe(
+            "C:/workspace/env/miniconda3/Lib/email/architecture.rst",
+            "rst"
+        ));
     }
 
     #[test]

@@ -366,10 +366,14 @@ async function loadDupStatus() {
 }
 
 async function cleanDups() {
-  const hashes = selectedGroups.value.map(g => g.hash)
+  const groups = selectedGroups.value
+  const hashes = groups.map(g => g.hash)
+  const dupFileCount = groups.reduce((n, g) => n + g.copies.length - 1, 0)
   const ok = await confirmDialog(
-    `确认删除 ${hashes.length} 组重复文件？\n将释放 ${formatBytes(selectedSavings.value)} 磁盘空间。\n此操作不可恢复！`,
-    { title: '清理重复文件', confirmText: '删除', danger: true }
+    `即将永久删除 ${dupFileCount} 个文件（${hashes.length} 组重复，释放 ${formatBytes(selectedSavings.value)} 磁盘空间）。\n\n` +
+    `文件将被直接从磁盘删除：不进入回收站，无法通过任何方式找回。\n每组仅保留路径最浅的一份，其余副本全部删除。\n\n` +
+    `删除前请确认保留的文件位置符合预期。`,
+    { title: '永久删除重复文件', confirmText: '删除', danger: true, typeToConfirm: '删除' }
   )
   if (!ok) return
   dupCleaning.value = true

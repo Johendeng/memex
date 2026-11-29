@@ -85,7 +85,18 @@ const dlgVisible = await page.locator('.dlg').isVisible()
 check('应用内确认框弹出（wry 下原生 confirm 无效）', dlgVisible)
 
 if (dlgVisible) {
-  // 6. Confirm deletion in the in-app dialog
+  // 6. Confirm deletion in the in-app dialog — type-to-confirm: the danger
+  // button must stay disabled until the user types 删除
+  const btnDisabled = await page.locator('.dlg-btn-primary').isDisabled()
+  check('郑重确认：输入前删除按钮禁用', btnDisabled)
+  if (await page.locator('.dlg-input').isVisible()) {
+    await page.fill('.dlg-input', '删')
+    check('输入不完整时仍禁用', await page.locator('.dlg-btn-primary').isDisabled())
+    await page.fill('.dlg-input', '删除')
+    check('输入「删除」后启用', !(await page.locator('.dlg-btn-primary').isDisabled()))
+  } else {
+    check('郑重确认输入框存在', false, '（.dlg-input 未出现）')
+  }
   await page.click('.dlg-btn-primary')
   await page.waitForTimeout(500)
 
