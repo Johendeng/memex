@@ -1,3 +1,87 @@
+# v1.3.1 — 重复文件清理安全加固 / Safe Duplicate Cleanup
+
+> 重复文件扫描三层安全过滤（杜绝误删软件文件）+ 删除前郑重确认（type-to-confirm）——本版本主打「清理只碰你的文档，且删前必经人工确认」。
+
+---
+
+## 中文
+
+### 🧹 重复文件清理三层安全过滤（本轮主打）
+
+1.3.0 的重复扫描曾把软件自带的文档（conda/CMake Help/JDK legal 等）当成重复候选，删除后可能影响程序运行。本版用三层规则严格收窄候选：
+
+- **前缀黑名单**：路径分段以已知危险片段开头即排除（`miniconda3`、`node_modules`、`venv`、`target` 等）。修复了 1.3.1 早期整段匹配挡不住 `miniconda3` 的漏网
+- **软件目录探测**：扫描时逐级探测祖先目录（跳过盘符根），目录内 ≥2 个二进制文件（exe/dll…）或含标记子目录（bin/lib/include…）即判定为软件目录，其下所有文件不进候选——对未知软件目录同样有效，零配置
+- **自身目录兜底**：版本号目录（如 `cmake-3.17`、`5.0.13.8035`）且本身是软件目录，或程序资源目录（同目录 ≥2 个模型/数据文件，如 OCR 模型目录），均排除
+
+中文目录名永不触发版本号匹配；单个 exe 不会连累整个 Downloads 目录的文档；探测结果按目录缓存，扫描性能不受影响。旧扫描缓存因格式版本升级自动作废，首次扫描会全量重扫一次。
+
+### ⚠️ 删除前郑重确认（type-to-confirm）
+
+- 确认框明确写出**将删除的文件数**（而非组数）、"**不进入回收站，无法通过任何方式找回**"
+- 删除按钮在手动输入「**删除**」二字前保持禁用，红色危险样式，输入框自动聚焦
+- Esc 随时可取消；其他对话框（删记忆/删笔记等）行为不变
+
+### 🔧 其他改进（自 1.3.0）
+
+- 去重扫描不再随启动自动触发，结果缓存落盘跨启动复用，重启后秒出结果
+- 向量生成/重索引并发时去重缓存不再被反复失效（指纹改多重集哈希）
+- 向量重算加密度闸门：仅向量层文件变动才触发，CPU 占用大幅下降
+- 索引更新期间保留旧扫描结果并显示「结果可能过期」徽标
+
+### 📦 安装包
+
+| 平台 | 文件 | 说明 |
+|------|------|------|
+| Windows | `Memex-Setup-1.3.1.exe` | Inno Setup 安装程序，x86_64 |
+| macOS | `Memex-macOS-universal.tar.gz` | .app bundle，arm64 + x86_64 |
+| Linux | `Memex-x86_64.AppImage` | AppImage，x86_64 |
+
+### 📝 许可
+
+Apache-2.0 · Copyright 2026 JohenDeng
+
+---
+
+## English
+
+### 🧹 Three-Tier Safety Filter for Duplicate Cleanup (Highlight)
+
+The 1.3.0 duplicate scan treated software-bundled documents (conda libs, CMake Help, JDK legal files) as cleanup candidates — deleting them could break programs. This release narrows candidates with three tiers:
+
+- **Prefix blacklist**: any path segment starting with a known risky prefix (`miniconda3`, `node_modules`, `venv`, `target`, …) is excluded — fixing the exact-match miss on `miniconda3`
+- **Software directory detection**: ancestor directories are probed at scan time (drive root skipped); a dir with ≥2 binaries (exe/dll…) or marker subdirs (bin/lib/include…) is a software tree and all files under it are excluded — works for unknown software too, zero config
+- **Own-directory fallback**: version-named dirs (`cmake-3.17`, `5.0.13.8035`) that are also software dirs, and program-resource dirs (≥2 model/data files alongside, e.g. an OCR model dir), are excluded
+
+Non-ASCII directory names never match version patterns; a single exe does not condemn a whole Downloads folder; probe results are cached per directory so scan speed is unaffected. Old scan caches are auto-invalidated by the format-version bump; the first scan after upgrade re-hashes once.
+
+### ⚠️ Type-to-Confirm Before Deletion
+
+- The dialog states the **number of files** to delete (not groups) and that files are "**removed from disk directly — no recycle bin, no way to recover**"
+- The delete button stays disabled until you type "**删除**"; red danger styling, input auto-focused
+- Esc cancels anytime; other dialogs (memory/note deletion) unchanged
+
+### 🔧 Other Improvements (since 1.3.0)
+
+- Dedup scan no longer auto-triggers on startup; the result cache persists across restarts
+- The scan cache no longer thrashes during embedding/reindex (multiset-hash fingerprint)
+- Vector recomputation gated by density layer changes — much lower CPU
+- Stale results keep showing with an "index updating" badge during reindex
+
+### 📦 Downloads
+
+| Platform | File | Notes |
+|----------|------|-------|
+| Windows | `Memex-Setup-1.3.1.exe` | Inno Setup installer, x86_64 |
+| macOS | `Memex-macOS-universal.tar.gz` | .app bundle, arm64 + x86_64 |
+| Linux | `Memex-x86_64.AppImage` | AppImage, x86_64 |
+
+### 📝 License
+
+Apache-2.0 · Copyright 2026 JohenDeng
+
+---
+
 # v1.3.0 — 信息密度漏斗 / Information-Density Funnel
 
 > 零配置三层文件选择、向量重建 CPU 大幅下降、重复文件清理全面可用、索引格式 v4——本版本主打「装完即用，不打扰你的电脑」。
